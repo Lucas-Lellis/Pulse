@@ -4,6 +4,8 @@ import { getSql } from "@/lib/server/db";
 
 export const dynamic = "force-dynamic";
 
+const HEX = /^#[0-9a-fA-F]{6}$/;
+
 export async function GET() {
   const user = await getSessionUser();
   return NextResponse.json({ user }, { status: 200 });
@@ -16,16 +18,43 @@ export async function PATCH(req: Request) {
   }
 
   try {
-    const body = (await req.json()) as { currentGame?: string | null };
-    const cleanGame =
-      typeof body.currentGame === "string" && body.currentGame.trim()
-        ? body.currentGame.trim().slice(0, 80)
-        : null;
+    const body = (await req.json()) as {
+      currentGame?: string | null;
+      name?: string;
+      avatarColor?: string;
+    };
+
+    const nextGame =
+      body.currentGame !== undefined
+        ? typeof body.currentGame === "string" && body.currentGame.trim()
+          ? body.currentGame.trim().slice(0, 80)
+          : null
+        : user.currentGame;
+
+    const nextName =
+      body.name !== undefined
+        ? String(body.name).trim().slice(0, 40)
+        : user.name;
+
+    if (nextName.length < 2) {
+      return NextResponse.json(
+        { detail: "O nome precisa ter pelo menos 2 caracteres." },
+        { status: 400 }
+      );
+    }
+
+    const nextColor =
+      body.avatarColor !== undefined && HEX.test(String(body.avatarColor).trim())
+        ? String(body.avatarColor).trim()
+        : user.avatarColor;
 
     const sql = getSql();
     const [updated] = await sql`
       UPDATE pulse_users
-      SET current_game = ${cleanGame}, last_seen_at = now()
+      SET name = ${nextName},
+          avatar_color = ${nextColor},
+          current_game = ${nextGame},
+          last_seen_at = now()
       WHERE id = ${user.id}::uuid
       RETURNING id, name, email, avatar_color, current_game
     `;
@@ -45,7 +74,7 @@ export async function PATCH(req: Request) {
   } catch (err) {
     console.error("PATCH /api/auth/me error:", err);
     return NextResponse.json(
-      { detail: "Não foi possível atualizar status." },
+      { detail: "Não foi possível atualizar o perfil." },
       { status: 500 }
     );
   }

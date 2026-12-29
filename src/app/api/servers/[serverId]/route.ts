@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { getSessionUser } from "@/lib/server/auth";
+import { generateInviteCode, getSessionUser } from "@/lib/server/auth";
 import { getSql } from "@/lib/server/db";
 
 export const dynamic = "force-dynamic";
@@ -56,6 +56,7 @@ export async function GET(
         vp.channel_id,
         vp.user_id,
         vp.muted,
+        vp.server_muted,
         vp.deafened,
         vp.screen_sharing,
         u.name,
@@ -91,7 +92,8 @@ export async function GET(
         userId: v.user_id as string,
         name: v.name as string,
         avatarColor: v.avatar_color as string,
-        muted: Boolean(v.muted),
+        muted: Boolean(v.muted) || Boolean(v.server_muted),
+        serverMuted: Boolean(v.server_muted),
         deafened: Boolean(v.deafened),
         screenSharing: Boolean(v.screen_sharing),
         currentGame: (v.current_game as string | null) ?? null,
@@ -167,4 +169,158 @@ export async function POST(
       { status: 500 }
     );
   }
+}
+
+export async function PATCH(
+  req: Request,
+  context: { params: Promise<{ serverId: string }> }
+) {
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json({ detail: "Não autenticado." }, { status: 401 });
+  }
+
+  const { serverId } = await context.params;
+  const sql = getSql();
+
+  const [srv] = await sql`
+    SELECT id, name, icon_color, invite_code, owner_id
+    FROM pulse_servers
+    WHERE id = ${serverId}::uuid
+    LIMIT 1
+  `;
+  if (!srv) {
+    return NextResponse.json({ detail: "Squad não encontrado." }, { status: 404 });
+  }
+  if ((srv.owner_id as string) !== user.id) {
+    return NextResponse.json(
+      { detail: "Apenas o dono do squad pode editar configurações." },
+      { status: 403 }
+    );
+  }
+
+  const body = (await req.json()) as {
+    name?: string;
+    regenerateInvite?: boolean;
+  };
+  const nextName =
+    body.name !== undefined
+      ? String(body.name).trim().slice(0, 40)
+      : (srv.name as string);
+  if (nextName.length < 2) {
+    return NextResponse.json(
+      { detail: "O nome precisa ter pelo menos 2 caracteres." },
+      { status: 400 }
+    );
+  }
+  const nextCode = body.regenerateInvite
+    ? generateInviteCode()
+    : (srv.invite_code as string);
+
+  const [updated] = await sql`
+    UPDATE pulse_servers
+    SET name = ${nextName}, invite_code = ${nextCode}
+    WHERE id = ${serverId}::uuid
+    RETURNING id, name, icon_color, invite_code, owner_id
+  `;
+
+  return NextResponse.json(
+    {
+      server: {
+        id: updated.id as string,
+        name: updated.name as string,
+        iconColor: updated.icon_color as string,
+        inviteCode: updated.invite_code as string,
+        ownerId: updated.owner_id as string,
+        role: "owner" as const,
+      },
+    },
+    { status: 200 }
+  );
+}
+
+export async function DELETE(
+  req: Request,
+  context: { params: Promise<{ serverId: string }> }
+) {
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json({ detail: "Não autenticado." }, { status: 401 });
+  }
+
+  const { serverId } = await context.params;
+  const { searchParams } = new URL(req.url);
+  const channelId = searchParams.get("channelId")?.trim();
+  const memberId = searchParams.get("memberId")?.trim();
+  const leave = searchParams.get("leave") === "1";
+
+  const sql = getSql();
+  const [srv] = await sql`
+    SELECT id, owner_id FROM pulse_servers WHERE id = ${serverId}::uuid LIMIT 1
+  `;
+  if (!srv) {
+    return NextResponse.json({ detail: "Squad não encontrado." }, { status: 404 });
+  }
+  const isOwner = (srv.owner_id as string) === user.id;
+
+  // 1. Sair do squad (membro)
+  if (leave) {
+    if (isOwner) {
+      return NextResponse.json(
+        { detail: "Como dono, use 'Deletar squad' para encerrar o servidor." },
+        { status: 400 }
+      );
+    }
+    await sql`
+      DELETE FROM pulse_server_members
+      WHERE server_id = ${serverId}::uuid AND user_id = ${user.id}::uuid
+    `;
+    await sql`
+      DELETE FROM pulse_voice_participants
+      WHERE user_id = ${user.id}::uuid
+        AND channel_id IN (SELECT id FROM pulse_channels WHERE server_id = ${serverId}::uuid)
+    `;
+    return NextResponse.json({ ok: true, left: true }, { status: 200 });
+  }
+
+  // A partir daqui, apenas o dono
+  if (!isOwner) {
+    return NextResponse.json(
+      { detail: "Apenas o dono do squad pode executar esta ação." },
+      { status: 403 }
+    );
+  }
+
+  // 2. Excluir canal específico
+  if (channelId) {
+    await sql`
+      DELETE FROM pulse_channels
+      WHERE id = ${channelId}::uuid AND server_id = ${serverId}::uuid
+    `;
+    return NextResponse.json({ ok: true, deletedChannelId: channelId }, { status: 200 });
+  }
+
+  // 3. Expulsar membro
+  if (memberId) {
+    if (memberId === user.id) {
+      return NextResponse.json(
+        { detail: "Você não pode expulsar a si mesmo." },
+        { status: 400 }
+      );
+    }
+    await sql`
+      DELETE FROM pulse_server_members
+      WHERE server_id = ${serverId}::uuid AND user_id = ${memberId}::uuid
+    `;
+    await sql`
+      DELETE FROM pulse_voice_participants
+      WHERE user_id = ${memberId}::uuid
+        AND channel_id IN (SELECT id FROM pulse_channels WHERE server_id = ${serverId}::uuid)
+    `;
+    return NextResponse.json({ ok: true, kickedUserId: memberId }, { status: 200 });
+  }
+
+  // 4. Deletar squad inteiro
+  await sql`DELETE FROM pulse_servers WHERE id = ${serverId}::uuid`;
+  return NextResponse.json({ ok: true, deletedServerId: serverId }, { status: 200 });
 }

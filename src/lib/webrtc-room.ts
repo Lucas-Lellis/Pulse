@@ -1,5 +1,6 @@
 "use client";
 
+import type { PulseAudioSettings } from "@/lib/audio-settings";
 import type { VoiceParticipantDto } from "@/lib/types";
 
 const ICE_SERVERS: RTCIceServer[] = [
@@ -26,6 +27,7 @@ export class PulseVoiceRoom {
   private localAudio: MediaStream | null = null;
   private localScreen: MediaStream | null = null;
   private peers = new Map<string, RTCPeerConnection>();
+  private pendingIce = new Map<string, RTCIceCandidateInit[]>();
   private remotes = new Map<string, RemoteMediaState>();
   private lastSignalId = 0;
   private signalTimer: number | null = null;
@@ -37,29 +39,45 @@ export class PulseVoiceRoom {
   private onRemotesChange: (remotes: RemoteMediaState[]) => void;
   private onParticipantsChange: (participants: VoiceParticipantDto[]) => void;
   private onLocalScreenChange: (stream: MediaStream | null) => void;
+  private onMovedChannel?: (newChannelId: string) => void;
+  private onForceDisconnect?: () => void;
+  private onServerMutedChange?: (serverMuted: boolean) => void;
+  private audioSettings?: PulseAudioSettings;
+  private hasJoined = false;
 
   constructor(opts: {
     channelId: string;
     myUserId: string;
+    audioSettings?: PulseAudioSettings;
     onRemotesChange: (remotes: RemoteMediaState[]) => void;
     onParticipantsChange: (participants: VoiceParticipantDto[]) => void;
     onLocalScreenChange: (stream: MediaStream | null) => void;
+    onMovedChannel?: (newChannelId: string) => void;
+    onForceDisconnect?: () => void;
+    onServerMutedChange?: (serverMuted: boolean) => void;
   }) {
     this.channelId = opts.channelId;
     this.myUserId = opts.myUserId;
+    this.audioSettings = opts.audioSettings;
     this.onRemotesChange = opts.onRemotesChange;
     this.onParticipantsChange = opts.onParticipantsChange;
     this.onLocalScreenChange = opts.onLocalScreenChange;
+    this.onMovedChannel = opts.onMovedChannel;
+    this.onForceDisconnect = opts.onForceDisconnect;
+    this.onServerMutedChange = opts.onServerMutedChange;
   }
 
   async join(): Promise<void> {
     try {
+      const cfg = this.audioSettings;
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: cfg?.echoCancellation ?? true,
+        noiseSuppression: cfg?.noiseSuppression ?? true,
+        autoGainControl: cfg?.autoGainControl ?? true,
+        ...(cfg?.inputDeviceId ? { deviceId: { ideal: cfg.inputDeviceId } } : {}),
+      };
       this.localAudio = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-        },
+        audio: audioConstraints,
         video: false,
       });
     } catch {
@@ -164,6 +182,7 @@ export class PulseVoiceRoom {
       pc.close();
     }
     this.peers.clear();
+    this.pendingIce.clear();
     this.remotes.clear();
     this.onRemotesChange([]);
     this.onLocalScreenChange(null);
@@ -182,10 +201,34 @@ export class PulseVoiceRoom {
           muted: this.muted,
           deafened: this.deafened,
           screenSharing: Boolean(this.localScreen),
+          isHeartbeat: this.hasJoined,
         }),
       });
       if (!res.ok) return;
-      const data = (await res.json()) as { participants?: VoiceParticipantDto[] };
+      this.hasJoined = true;
+      const data = (await res.json()) as {
+        participants?: VoiceParticipantDto[];
+        disconnected?: boolean;
+        movedToChannelId?: string;
+        serverMuted?: boolean;
+      };
+      if (data.disconnected) {
+        this.onForceDisconnect?.();
+        return;
+      }
+      if (data.movedToChannelId && data.movedToChannelId !== this.channelId) {
+        this.onMovedChannel?.(data.movedToChannelId);
+        return;
+      }
+      if (data.serverMuted !== undefined) {
+        if (data.serverMuted && !this.muted) {
+          this.muted = true;
+          if (this.localAudio) {
+            for (const t of this.localAudio.getAudioTracks()) t.enabled = false;
+          }
+        }
+        this.onServerMutedChange?.(Boolean(data.serverMuted));
+      }
       const list = data.participants ?? [];
       this.onParticipantsChange(list);
 
@@ -195,6 +238,7 @@ export class PulseVoiceRoom {
         if (!activeIds.has(peerId)) {
           this.peers.get(peerId)?.close();
           this.peers.delete(peerId);
+          this.pendingIce.delete(peerId);
           this.remotes.delete(peerId);
           this.emitRemotes();
         }
@@ -221,15 +265,28 @@ export class PulseVoiceRoom {
     this.peers.set(peerId, pc);
 
     if (this.localAudio) {
-      for (const track of this.localAudio.getTracks()) {
+      for (const track of this.localAudio.getAudioTracks()) {
         pc.addTrack(track, this.localAudio);
       }
+    } else {
+      // Mesmo sem microfone, negocia recebimento de áudio remoto no SDP
+      pc.addTransceiver("audio", { direction: "recvonly" });
     }
     if (this.localScreen) {
       for (const track of this.localScreen.getTracks()) {
         pc.addTrack(track, this.localScreen);
       }
     }
+
+    pc.onconnectionstatechange = () => {
+      if (pc.connectionState === "failed") {
+        pc.close();
+        this.peers.delete(peerId);
+        this.pendingIce.delete(peerId);
+        this.remotes.delete(peerId);
+        this.emitRemotes();
+      }
+    };
 
     pc.onicecandidate = (e) => {
       if (e.candidate) {
@@ -238,14 +295,14 @@ export class PulseVoiceRoom {
     };
 
     pc.ontrack = (e) => {
-      const stream = e.streams[0] ?? new MediaStream([e.track]);
       const current = this.remotes.get(peerId) ?? {
         userId: peerId,
         audioStream: null,
         screenStream: null,
       };
       if (e.track.kind === "video") {
-        current.screenStream = stream;
+        const videoStream = e.streams[0] ?? new MediaStream([e.track]);
+        current.screenStream = videoStream;
         e.track.addEventListener("ended", () => {
           const cur = this.remotes.get(peerId);
           if (cur) {
@@ -254,9 +311,10 @@ export class PulseVoiceRoom {
           }
         });
       } else {
-        current.audioStream = stream;
+        // Cria um MediaStream novo contendo a track de áudio para disparar playback confiável no React
+        current.audioStream = new MediaStream([e.track]);
       }
-      this.remotes.set(peerId, current);
+      this.remotes.set(peerId, { ...current });
       this.emitRemotes();
     };
 
@@ -291,6 +349,19 @@ export class PulseVoiceRoom {
     }
   }
 
+  private async flushPendingIce(peerId: string, pc: RTCPeerConnection) {
+    const queue = this.pendingIce.get(peerId);
+    if (!queue || queue.length === 0) return;
+    this.pendingIce.delete(peerId);
+    for (const candidate of queue) {
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // ignora candidato expirado
+      }
+    }
+  }
+
   private async handleSignal(sig: SignalRow) {
     const pc = this.createPeerConnection(sig.fromUserId);
     try {
@@ -298,6 +369,7 @@ export class PulseVoiceRoom {
         await pc.setRemoteDescription(
           new RTCSessionDescription(sig.payload as RTCSessionDescriptionInit)
         );
+        await this.flushPendingIce(sig.fromUserId, pc);
         const answer = await pc.createAnswer();
         await pc.setLocalDescription(answer);
         await this.sendSignal(sig.fromUserId, "answer", answer);
@@ -306,11 +378,17 @@ export class PulseVoiceRoom {
           await pc.setRemoteDescription(
             new RTCSessionDescription(sig.payload as RTCSessionDescriptionInit)
           );
+          await this.flushPendingIce(sig.fromUserId, pc);
         }
       } else if (sig.kind === "ice") {
-        await pc.addIceCandidate(
-          new RTCIceCandidate(sig.payload as RTCIceCandidateInit)
-        );
+        const cand = sig.payload as RTCIceCandidateInit;
+        if (pc.remoteDescription) {
+          await pc.addIceCandidate(new RTCIceCandidate(cand));
+        } else {
+          const list = this.pendingIce.get(sig.fromUserId) ?? [];
+          list.push(cand);
+          this.pendingIce.set(sig.fromUserId, list);
+        }
       }
     } catch {
       // ignora sinais fora de ordem

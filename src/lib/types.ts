@@ -78,6 +78,7 @@ export interface VoiceParticipantDto {
   name: string;
   avatarColor: string;
   muted: boolean;
+  serverMuted?: boolean;
   deafened: boolean;
   screenSharing: boolean;
   currentGame: string | null;

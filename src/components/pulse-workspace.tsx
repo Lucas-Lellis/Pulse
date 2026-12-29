@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowRightLeft,
   Check,
   Copy,
   Gamepad2,
@@ -19,17 +20,28 @@ import {
   PhoneOff,
   Play,
   Plus,
+  RefreshCw,
   Reply,
   Send,
+  Settings,
   Sun,
   Moon,
   Trash2,
+  UserMinus,
   Users,
   Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { GameHubView } from "@/components/game-hub-view";
 import { usePulse } from "@/components/pulse-providers";
+import { UserSettingsModal } from "@/components/user-settings-modal";
+import {
+  DEFAULT_AUDIO_SETTINGS,
+  loadAudioSettings,
+  saveAudioSettings,
+  type PulseAudioSettings,
+} from "@/lib/audio-settings";
 import type {
   ChannelDto,
   GameShortcutDto,
@@ -88,17 +100,112 @@ function VideoTile({
 function RemoteAudioPlayer({
   stream,
   deafened,
+  volumePct = 100,
+  localMuted = false,
+  outputDeviceId = "",
 }: {
   stream: MediaStream;
   deafened: boolean;
+  volumePct?: number;
+  localMuted?: boolean;
+  outputDeviceId?: string;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const gainRef = useRef<GainNode | null>(null);
+  const ctxRef = useRef<AudioContext | null>(null);
+
+  // 1. Sempre anexa o stream ao <audio> nativo (obrigatório no Chrome para decodificar áudio WebRTC)
   useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.srcObject = stream;
-      audioRef.current.muted = deafened;
+    const el = audioRef.current;
+    if (!el) return;
+    el.srcObject = stream;
+    el.play().catch(() => undefined);
+
+    return () => {
+      el.srcObject = null;
+    };
+  }, [stream]);
+
+  // Aplica dispositivo de saída (fone/caixa) quando suportado pelo navegador
+  useEffect(() => {
+    const el = audioRef.current as
+      | (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
+      | null;
+    if (el?.setSinkId && outputDeviceId) {
+      el.setSinkId(outputDeviceId).catch(() => undefined);
     }
-  }, [stream, deafened]);
+  }, [outputDeviceId, stream]);
+
+  // 2. Usa <audio> nativo para 0–100% (100% confiável) e Web Audio GainNode apenas para boost > 100%
+  useEffect(() => {
+    const el = audioRef.current;
+    const isSilenced = deafened || localMuted || volumePct <= 0;
+    const needsBoost = !isSilenced && volumePct > 100;
+
+    if (!needsBoost) {
+      // Desliga GainNode se existia e devolve o áudio direto ao <audio> nativo
+      if (gainRef.current) {
+        gainRef.current.gain.value = 0;
+      }
+      if (el) {
+        el.muted = isSilenced;
+        el.volume = Math.max(0, Math.min(1, volumePct / 100));
+        if (!isSilenced) el.play().catch(() => undefined);
+      }
+      return;
+    }
+
+    // Modo Boost (105%–200%): mantém <audio muted> rodando para decodificar WebRTC no Chrome
+    // e amplifica pelo GainNode
+    if (el) {
+      el.muted = true;
+      el.play().catch(() => undefined);
+    }
+
+    if (!ctxRef.current) {
+      try {
+        const AudioCtx =
+          window.AudioContext ||
+          (window as unknown as { webkitAudioContext: typeof AudioContext })
+            .webkitAudioContext;
+        const ctx = new AudioCtx();
+        const src = ctx.createMediaStreamSource(stream);
+        const gain = ctx.createGain();
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        ctxRef.current = ctx;
+        gainRef.current = gain;
+      } catch {
+        // Fallback: se AudioContext falhar, toca em 100% no <audio> nativo
+        if (el) {
+          el.muted = false;
+          el.volume = 1;
+        }
+        return;
+      }
+    }
+
+    if (gainRef.current) {
+      gainRef.current.gain.value = Math.min(2, volumePct / 100);
+    }
+    if (ctxRef.current?.state === "suspended") {
+      void ctxRef.current.resume();
+    }
+  }, [stream, deafened, localMuted, volumePct]);
+
+  // Limpa AudioContext ao desmontar ou trocar stream
+  useEffect(() => {
+    return () => {
+      try {
+        void ctxRef.current?.close();
+      } catch {
+        // noop
+      }
+      ctxRef.current = null;
+      gainRef.current = null;
+    };
+  }, [stream]);
+
   return <audio ref={audioRef} autoPlay playsInline />;
 }
 
@@ -152,6 +259,33 @@ export function PulseWorkspace() {
   const [newChannelName, setNewChannelName] = useState("");
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [copiedInvite, setCopiedInvite] = useState(false);
+
+  // Configurações do Squad (renomear, regenerar convite, deletar squad)
+  const [serverSettingsOpen, setServerSettingsOpen] = useState(false);
+  const [editServerName, setEditServerName] = useState("");
+  const [confirmDeleteServer, setConfirmDeleteServer] = useState(false);
+
+  // Controle Individual de Áudio (0–200% + Mute Local) e Moderação por Pessoa
+  const [peerVolumes, setPeerVolumes] = useState<Record<string, number>>({});
+  const [peerLocalMuted, setPeerLocalMuted] = useState<Record<string, boolean>>(
+    {}
+  );
+  const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
+
+  // Menu de Configurações do Usuário (Perfil, Voz & Áudio, Aparência)
+  const [userSettingsOpen, setUserSettingsOpen] = useState(false);
+  const [audioSettings, setAudioSettings] = useState<PulseAudioSettings>(
+    DEFAULT_AUDIO_SETTINGS
+  );
+
+  useEffect(() => {
+    setAudioSettings(loadAudioSettings());
+  }, []);
+
+  function handleUpdateAudioSettings(next: PulseAudioSettings) {
+    setAudioSettings(next);
+    saveAudioSettings(next);
+  }
 
   const chatEndRef = useRef<HTMLDivElement | null>(null);
 
@@ -275,6 +409,7 @@ export function PulseWorkspace() {
     const room = new PulseVoiceRoom({
       channelId,
       myUserId: user.id,
+      audioSettings,
       onRemotesChange: setRemotes,
       onParticipantsChange: (list) => {
         setVoiceParticipants((prev) => {
@@ -283,6 +418,17 @@ export function PulseWorkspace() {
         });
       },
       onLocalScreenChange: setLocalScreen,
+      onMovedChannel: (newChannelId) => {
+        toast("Você foi movido para outra sala de voz.", "info");
+        void handleJoinVoice(newChannelId);
+      },
+      onForceDisconnect: () => {
+        toast("Você foi desconectado da sala de voz.", "info");
+        void handleLeaveVoice();
+      },
+      onServerMutedChange: (isServerMuted) => {
+        if (isServerMuted) setMuted(true);
+      },
     });
 
     roomRef.current = room;
@@ -533,6 +679,149 @@ export function PulseWorkspace() {
     toast(`Canal "${data.channel.name}" criado!`, "success");
   }
 
+  async function handleUpdateServer(opts: {
+    name?: string;
+    regenerateInvite?: boolean;
+  }) {
+    if (!activeServer) return;
+    const res = await fetch(`/api/servers/${activeServer.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(opts),
+    });
+    const data = (await res.json()) as {
+      server?: Partial<ServerDto>;
+      detail?: string;
+    };
+    if (!res.ok || !data.server) {
+      toast(data.detail || "Não foi possível atualizar o squad.", "error");
+      return;
+    }
+    setServers((prev) =>
+      prev.map((s) =>
+        s.id === activeServer.id ? { ...s, ...data.server } : s
+      )
+    );
+    toast(
+      opts.regenerateInvite
+        ? "Novo código de convite gerado!"
+        : "Squad atualizado!",
+      "success"
+    );
+  }
+
+  async function handleDeleteOrLeaveServer() {
+    if (!activeServer) return;
+    const isOwner = activeServer.role === "owner";
+    const url = isOwner
+      ? `/api/servers/${activeServer.id}`
+      : `/api/servers/${activeServer.id}?leave=1`;
+    const res = await fetch(url, { method: "DELETE" });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { detail?: string };
+      toast(data.detail || "Erro ao sair/deletar squad.", "error");
+      return;
+    }
+    if (activeVoiceChannelId) {
+      await handleLeaveVoice();
+    }
+    const remaining = servers.filter((s) => s.id !== activeServer.id);
+    setServers(remaining);
+    setActiveServerId(remaining[0]?.id ?? null);
+    setServerSettingsOpen(false);
+    setConfirmDeleteServer(false);
+    toast(
+      isOwner
+        ? `Squad "${activeServer.name}" deletado.`
+        : `Você saiu de "${activeServer.name}".`,
+      "info"
+    );
+  }
+
+  async function handleDeleteChannel(channel: ChannelDto) {
+    if (!activeServer) return;
+    const res = await fetch(
+      `/api/servers/${activeServer.id}?channelId=${encodeURIComponent(
+        channel.id
+      )}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      toast("Não foi possível excluir o canal.", "error");
+      return;
+    }
+    if (activeVoiceChannelId === channel.id) {
+      await handleLeaveVoice();
+    }
+    setChannels((prev) => {
+      const next = prev.filter((c) => c.id !== channel.id);
+      if (activeTextChannelId === channel.id) {
+        const firstText = next.find((c) => c.type === "text");
+        setActiveTextChannelId(firstText?.id ?? null);
+      }
+      return next;
+    });
+    toast(`Canal "${channel.name}" excluído.`, "info");
+  }
+
+  async function handleKickMember(targetUserId: string, targetName: string) {
+    if (!activeServer) return;
+    const res = await fetch(
+      `/api/servers/${activeServer.id}?memberId=${encodeURIComponent(
+        targetUserId
+      )}`,
+      { method: "DELETE" }
+    );
+    if (!res.ok) {
+      toast("Não foi possível expulsar o membro.", "error");
+      return;
+    }
+    setMembers((prev) => prev.filter((m) => m.id !== targetUserId));
+    setVoiceParticipants((prev) =>
+      prev.filter((p) => p.userId !== targetUserId)
+    );
+    setSelectedPersonId(null);
+    toast(`${targetName} foi removido do squad.`, "info");
+  }
+
+  async function handleModerateVoice(
+    targetUserId: string,
+    action: "move" | "mute" | "disconnect",
+    extra?: { targetChannelId?: string; serverMuted?: boolean }
+  ) {
+    if (!activeServer) return;
+    const res = await fetch("/api/voice", {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        serverId: activeServer.id,
+        targetUserId,
+        action,
+        ...extra,
+      }),
+    });
+    if (!res.ok) {
+      const data = (await res.json().catch(() => ({}))) as { detail?: string };
+      toast(data.detail || "Não foi possível moderar na voz.", "error");
+      return;
+    }
+    void loadServerState(activeServer.id);
+    if (action === "move") {
+      toast("Participante movido de sala!", "success");
+      setSelectedPersonId(null);
+    } else if (action === "mute") {
+      toast(
+        extra?.serverMuted
+          ? "Participante mutado na sala."
+          : "Participante desmutado na sala.",
+        "info"
+      );
+    } else {
+      toast("Participante desconectado da voz.", "info");
+      setSelectedPersonId(null);
+    }
+  }
+
   async function handleLogout() {
     await handleLeaveVoice();
     await fetch("/api/auth/logout", { method: "POST" });
@@ -559,13 +848,19 @@ export function PulseWorkspace() {
 
   return (
     <div className="flex h-[100dvh] w-full overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]">
-      {/* Áudio remoto oculto dos peers na call */}
+      {/* Áudio remoto oculto dos peers na call (com volume individual 0–200%, volume geral e saída escolhida) */}
       {remotes.map((r) =>
         r.audioStream ? (
           <RemoteAudioPlayer
             key={r.userId}
             stream={r.audioStream}
             deafened={deafened}
+            volumePct={Math.round(
+              ((peerVolumes[r.userId] ?? 100) * audioSettings.masterVolume) /
+                100
+            )}
+            localMuted={Boolean(peerLocalMuted[r.userId])}
+            outputDeviceId={audioSettings.outputDeviceId}
           />
         ) : null
       )}
@@ -632,6 +927,15 @@ export function PulseWorkspace() {
         </div>
 
         <div className="flex flex-col items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setUserSettingsOpen(true)}
+            title="Configurações (Perfil, Voz e Áudio)"
+            aria-label="Abrir configurações"
+            className="flex h-10 w-10 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:border-[#0066FF] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <Settings className="h-4 w-4" />
+          </button>
           <button
             type="button"
             onClick={toggleTheme}
@@ -726,19 +1030,34 @@ export function PulseWorkspace() {
             {activeServer?.name ?? "Pulse"}
           </h2>
           {activeServer ? (
-            <button
-              type="button"
-              onClick={copyInviteCode}
-              title={`Código de convite: ${activeServer.inviteCode}`}
-              className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2.5 font-mono-data text-[10px] font-bold text-[var(--accent-text)] hover:border-[var(--accent-border)] cursor-pointer"
-            >
-              {copiedInvite ? (
-                <Check className="h-3 w-3" />
-              ) : (
-                <Copy className="h-3 w-3" />
-              )}
-              {activeServer.inviteCode}
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={copyInviteCode}
+                title={`Código de convite: ${activeServer.inviteCode}`}
+                className="inline-flex h-7 items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 font-mono-data text-[10px] font-bold text-[var(--accent-text)] hover:border-[var(--accent-border)] cursor-pointer"
+              >
+                {copiedInvite ? (
+                  <Check className="h-3 w-3" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                {activeServer.inviteCode}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setEditServerName(activeServer.name);
+                  setConfirmDeleteServer(false);
+                  setServerSettingsOpen(true);
+                }}
+                title="Configurações do Squad"
+                aria-label="Configurações do Squad"
+                className="flex h-7 w-7 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-muted)] hover:border-[var(--border-strong)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <Settings className="h-3.5 w-3.5" />
+              </button>
+            </div>
           ) : null}
         </div>
 
@@ -763,14 +1082,14 @@ export function PulseWorkspace() {
               {textChannels.map((ch) => {
                 const active = ch.id === activeTextChannelId;
                 return (
-                  <li key={ch.id}>
+                  <li key={ch.id} className="group flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => {
                         setActiveTextChannelId(ch.id);
                         setMobileMenuOpen(false);
                       }}
-                      className={`flex h-9 w-full items-center gap-2 rounded-xl px-2.5 text-xs font-bold transition cursor-pointer ${
+                      className={`flex h-9 flex-1 items-center gap-2 rounded-xl px-2.5 text-xs font-bold transition cursor-pointer ${
                         active
                           ? "bg-[#0066FF] text-white"
                           : "text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
@@ -779,6 +1098,17 @@ export function PulseWorkspace() {
                       <Hash className="h-3.5 w-3.5 shrink-0 opacity-75" />
                       <span className="truncate">{ch.name}</span>
                     </button>
+                    {activeServer.role === "owner" && textChannels.length > 1 ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteChannel(ch)}
+                        title={`Excluir #${ch.name}`}
+                        aria-label={`Excluir canal ${ch.name}`}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger-text)] group-hover:opacity-100 cursor-pointer"
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    ) : null}
                   </li>
                 );
               })}
@@ -808,54 +1138,74 @@ export function PulseWorkspace() {
                 );
                 return (
                   <li key={ch.id} className="space-y-1">
-                    <button
-                      type="button"
-                      onClick={() => void handleJoinVoice(ch.id)}
-                      className={`flex h-9 w-full items-center justify-between gap-2 rounded-xl px-2.5 text-xs font-bold transition cursor-pointer ${
-                        joined
-                          ? "border border-[var(--status-success-border)] bg-[var(--status-success-soft)] text-[var(--status-success-text)]"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 truncate">
-                        <Volume2 className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate">{ch.name}</span>
-                      </span>
-                      {peers.length > 0 ? (
-                        <span className="font-mono-data text-[10px] opacity-80">
-                          {peers.length}
+                    <div className="group flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => void handleJoinVoice(ch.id)}
+                        className={`flex h-9 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 text-xs font-bold transition cursor-pointer ${
+                          joined
+                            ? "border border-[var(--status-success-border)] bg-[var(--status-success-soft)] text-[var(--status-success-text)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 truncate">
+                          <Volume2 className="h-3.5 w-3.5 shrink-0" />
+                          <span className="truncate">{ch.name}</span>
                         </span>
+                        {peers.length > 0 ? (
+                          <span className="font-mono-data text-[10px] opacity-80">
+                            {peers.length}
+                          </span>
+                        ) : null}
+                      </button>
+                      {activeServer.role === "owner" && voiceChannels.length > 1 ? (
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteChannel(ch)}
+                          title={`Excluir sala ${ch.name}`}
+                          aria-label={`Excluir canal ${ch.name}`}
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger-text)] group-hover:opacity-100 cursor-pointer"
+                        >
+                          <Trash2 className="h-3 w-3" />
+                        </button>
                       ) : null}
-                    </button>
+                    </div>
 
                     {peers.length > 0 ? (
-                      <ul className="space-y-1 pl-6">
+                      <ul className="space-y-1 pl-5">
                         {peers.map((p) => (
-                          <li
-                            key={p.userId}
-                            className="flex items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]"
-                          >
-                            <span className="flex items-center gap-1.5 truncate">
-                              <span
-                                className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[9px] font-extrabold text-white"
-                                style={{ backgroundColor: p.avatarColor }}
-                              >
-                                {p.name.charAt(0).toUpperCase()}
-                              </span>
-                              <span className="truncate font-semibold">
-                                {p.name}
-                              </span>
-                            </span>
-                            <span className="flex items-center gap-1">
-                              {p.screenSharing ? (
-                                <span className="rounded bg-[#F83A3A] px-1 py-0.5 text-[9px] font-bold text-white">
-                                  AO VIVO
+                          <li key={p.userId}>
+                            <button
+                              type="button"
+                              onClick={() => setSelectedPersonId(p.userId)}
+                              title="Clique para ajustar volume, mutar ou mover"
+                              className="flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-left text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <span className="flex items-center gap-1.5 truncate">
+                                <span
+                                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[9px] font-extrabold text-white"
+                                  style={{ backgroundColor: p.avatarColor }}
+                                >
+                                  {p.name.charAt(0).toUpperCase()}
                                 </span>
-                              ) : null}
-                              {p.muted ? (
-                                <MicOff className="h-3 w-3 text-[var(--status-danger-text)]" />
-                              ) : null}
-                            </span>
+                                <span className="truncate font-semibold">
+                                  {p.name}
+                                </span>
+                              </span>
+                              <span className="flex items-center gap-1">
+                                {peerLocalMuted[p.userId] ? (
+                                  <VolumeX className="h-3 w-3 text-[var(--status-warning-text)]" />
+                                ) : null}
+                                {p.screenSharing ? (
+                                  <span className="rounded bg-[#F83A3A] px-1 py-0.5 text-[9px] font-bold text-white">
+                                    AO VIVO
+                                  </span>
+                                ) : null}
+                                {p.muted ? (
+                                  <MicOff className="h-3 w-3 text-[var(--status-danger-text)]" />
+                                ) : null}
+                              </span>
+                            </button>
                           </li>
                         ))}
                       </ul>
@@ -966,15 +1316,26 @@ export function PulseWorkspace() {
             </div>
           </div>
 
-          <button
-            type="button"
-            onClick={() => void handleLogout()}
-            title="Sair da conta"
-            aria-label="Sair da conta"
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--status-danger-text)] cursor-pointer"
-          >
-            <LogOut className="h-3.5 w-3.5" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1">
+            <button
+              type="button"
+              onClick={() => setUserSettingsOpen(true)}
+              title="Configurações"
+              aria-label="Configurações do usuário"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleLogout()}
+              title="Sair da conta"
+              aria-label="Sair da conta"
+              className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--status-danger-text)] cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" />
+            </button>
+          </div>
         </div>
       </aside>
 
@@ -1076,12 +1437,15 @@ export function PulseWorkspace() {
               </div>
             ) : null}
 
-            {/* Chips dos Participantes */}
+            {/* Chips dos Participantes (clicáveis para volume, mutar e mover) */}
             <div className="flex flex-wrap gap-2">
               {activeVoicePeers.map((p) => (
-                <div
+                <button
                   key={p.userId}
-                  className="flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] py-1 pr-3 pl-1.5 text-xs font-bold"
+                  type="button"
+                  onClick={() => setSelectedPersonId(p.userId)}
+                  title="Clique para ajustar som, mutar ou mover"
+                  className="flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] py-1 pr-3 pl-1.5 text-xs font-bold transition hover:border-[#0066FF] cursor-pointer"
                 >
                   <span
                     className="flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-extrabold text-white"
@@ -1090,12 +1454,21 @@ export function PulseWorkspace() {
                     {p.name.charAt(0).toUpperCase()}
                   </span>
                   <span>{p.name}</span>
+                  {peerVolumes[p.userId] !== undefined &&
+                  peerVolumes[p.userId] !== 100 ? (
+                    <span className="font-mono-data text-[10px] text-[var(--accent-text)]">
+                      {peerVolumes[p.userId]}%
+                    </span>
+                  ) : null}
+                  {peerLocalMuted[p.userId] ? (
+                    <VolumeX className="h-3 w-3 text-[var(--status-warning-text)]" />
+                  ) : null}
                   {p.muted ? (
                     <MicOff className="h-3 w-3 text-[var(--status-danger-text)]" />
                   ) : (
                     <span className="h-2 w-2 rounded-full bg-[#22C55E]" />
                   )}
-                </div>
+                </button>
               ))}
             </div>
           </section>
@@ -1375,39 +1748,49 @@ export function PulseWorkspace() {
             Membros ({members.length})
           </span>
         </div>
-        <ul className="flex-1 space-y-2 overflow-y-auto p-3">
+        <ul className="flex-1 space-y-1.5 overflow-y-auto p-3">
           {members.map((m) => (
-            <li
-              key={m.id}
-              className="flex items-center gap-2.5 rounded-xl px-2 py-1.5"
-            >
-              <div className="relative">
-                <span
-                  className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-extrabold text-white"
-                  style={{ backgroundColor: m.avatarColor }}
-                >
-                  {m.name.charAt(0).toUpperCase()}
-                </span>
-                <span
-                  className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-[var(--surface-subtle)] ${
-                    m.isOnline ? "bg-[#22C55E]" : "bg-[var(--text-muted)]"
-                  }`}
-                />
-              </div>
-              <div className="min-w-0">
-                <p className="truncate text-xs font-bold text-[var(--text-primary)]">
-                  {m.name}
-                </p>
-                {m.currentGame ? (
-                  <p className="truncate text-[10px] font-bold text-[var(--status-success-text)]">
-                    Jogando {m.currentGame}
-                  </p>
-                ) : (
-                  <p className="text-[10px] text-[var(--text-muted)]">
-                    {m.isOnline ? "Online" : "Offline"}
-                  </p>
-                )}
-              </div>
+            <li key={m.id}>
+              <button
+                type="button"
+                onClick={() => setSelectedPersonId(m.id)}
+                className="flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition hover:bg-[var(--surface-card)] cursor-pointer"
+              >
+                <div className="relative">
+                  <span
+                    className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-extrabold text-white"
+                    style={{ backgroundColor: m.avatarColor }}
+                  >
+                    {m.name.charAt(0).toUpperCase()}
+                  </span>
+                  <span
+                    className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-[var(--surface-subtle)] ${
+                      m.isOnline ? "bg-[#22C55E]" : "bg-[var(--text-muted)]"
+                    }`}
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <p className="truncate text-xs font-bold text-[var(--text-primary)]">
+                      {m.name}
+                    </p>
+                    {m.role === "owner" ? (
+                      <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9px] font-bold text-[var(--accent-text)]">
+                        DONO
+                      </span>
+                    ) : null}
+                  </div>
+                  {m.currentGame ? (
+                    <p className="truncate text-[10px] font-bold text-[var(--status-success-text)]">
+                      Jogando {m.currentGame}
+                    </p>
+                  ) : (
+                    <p className="text-[10px] text-[var(--text-muted)]">
+                      {m.isOnline ? "Online" : "Offline"}
+                    </p>
+                  )}
+                </div>
+              </button>
             </li>
           ))}
         </ul>
@@ -1535,6 +1918,387 @@ export function PulseWorkspace() {
           </div>
         </div>
       ) : null}
+
+      {/* Modal: Configurações do Squad (Renomear, Convite, Deletar / Sair) */}
+      {serverSettingsOpen && activeServer ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setServerSettingsOpen(false);
+          }}
+        >
+          <div className="impact-card w-full max-w-md space-y-5 p-6">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-extrabold">
+                Configurações do Squad
+              </h2>
+              <button
+                type="button"
+                onClick={() => setServerSettingsOpen(false)}
+                aria-label="Fechar"
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {activeServer.role === "owner" ? (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void handleUpdateServer({ name: editServerName });
+                }}
+                className="space-y-2.5"
+              >
+                <label className="text-xs font-bold text-[var(--text-muted)] uppercase">
+                  Nome do Squad
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={editServerName}
+                    onChange={(e) => setEditServerName(e.target.value)}
+                    className="h-10 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 text-sm focus:border-[#0066FF] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="h-10 rounded-full bg-[#0066FF] px-4 text-xs font-bold text-white hover:bg-[#1a75ff] cursor-pointer"
+                  >
+                    Salvar
+                  </button>
+                </div>
+              </form>
+            ) : null}
+
+            <div className="space-y-2 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-3.5">
+              <p className="text-[11px] font-bold text-[var(--text-muted)] uppercase">
+                Código de convite
+              </p>
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-mono-data text-base font-extrabold tracking-widest text-[var(--accent-text)]">
+                  {activeServer.inviteCode}
+                </span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={copyInviteCode}
+                    className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)] px-3 text-xs font-bold cursor-pointer"
+                  >
+                    <Copy className="h-3 w-3" />
+                    Copiar
+                  </button>
+                  {activeServer.role === "owner" ? (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        void handleUpdateServer({ regenerateInvite: true })
+                      }
+                      title="Gerar novo código"
+                      className="flex h-8 w-8 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    </button>
+                  ) : null}
+                </div>
+              </div>
+            </div>
+
+            <div className="border-t border-[var(--border-subtle)] pt-4">
+              {activeServer.role === "owner" ? (
+                confirmDeleteServer ? (
+                  <div className="space-y-2.5 rounded-2xl border border-[var(--status-danger-border)] bg-[var(--status-danger-soft)] p-3.5">
+                    <p className="text-xs font-bold text-[var(--status-danger-text)]">
+                      Tem certeza? Todos os canais e mensagens de &ldquo;{activeServer.name}&rdquo; serão apagados permanentemente.
+                    </p>
+                    <div className="grid grid-cols-2 gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteServer(false)}
+                        className="h-9 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] text-xs font-bold cursor-pointer"
+                      >
+                        Cancelar
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleDeleteOrLeaveServer()}
+                        className="h-9 rounded-full bg-[#F83A3A] text-xs font-extrabold text-white cursor-pointer"
+                      >
+                        Confirmar exclusão
+                      </button>
+                    </div>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteServer(true)}
+                    className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-full border border-[var(--status-danger-border)] bg-[var(--status-danger-soft)] text-xs font-bold text-[var(--status-danger-text)] hover:bg-[#F83A3A] hover:text-white cursor-pointer"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Deletar squad
+                  </button>
+                )
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteOrLeaveServer()}
+                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-full border border-[var(--status-danger-border)] bg-[var(--status-danger-soft)] text-xs font-bold text-[var(--status-danger-text)] hover:bg-[#F83A3A] hover:text-white cursor-pointer"
+                >
+                  <LogOut className="h-3.5 w-3.5" />
+                  Sair do squad
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Modal: Controle Individual de Pessoa (Volume 0–200%, Mutar, Mover de Sala, Expulsar) */}
+      {selectedPersonId && activeServer
+        ? (() => {
+            const member = members.find((m) => m.id === selectedPersonId);
+            const voicePeer = voiceParticipants.find(
+              (p) => p.userId === selectedPersonId
+            );
+            const personName = member?.name ?? voicePeer?.name ?? "Usuário";
+            const personColor =
+              member?.avatarColor ?? voicePeer?.avatarColor ?? "#0066FF";
+            const isSelf = selectedPersonId === user.id;
+            const isOwner = activeServer.role === "owner";
+            const vol = peerVolumes[selectedPersonId] ?? 100;
+            const isLocalMuted = Boolean(peerLocalMuted[selectedPersonId]);
+            const otherVoiceChannels = voiceChannels.filter(
+              (c) => c.id !== voicePeer?.channelId
+            );
+
+            return (
+              <div
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+                role="dialog"
+                aria-modal="true"
+                onClick={(e) => {
+                  if (e.target === e.currentTarget) setSelectedPersonId(null);
+                }}
+              >
+                <div className="impact-card w-full max-w-sm space-y-4 p-5">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex items-center gap-3 min-w-0">
+                      <span
+                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl text-sm font-extrabold text-white"
+                        style={{ backgroundColor: personColor }}
+                      >
+                        {personName.charAt(0).toUpperCase()}
+                      </span>
+                      <div className="min-w-0">
+                        <p className="font-display truncate text-base font-extrabold text-[var(--text-primary)]">
+                          {personName} {isSelf ? "(Você)" : ""}
+                        </p>
+                        <p className="text-xs text-[var(--text-muted)]">
+                          {voicePeer
+                            ? `Em voz · ${
+                                voiceChannels.find(
+                                  (c) => c.id === voicePeer.channelId
+                                )?.name ?? "Sala"
+                              }`
+                            : member?.isOnline
+                            ? "Online no squad"
+                            : "Offline"}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPersonId(null)}
+                      aria-label="Fechar"
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  {/* Controles Locais de Som (para qualquer outra pessoa) */}
+                  {!isSelf ? (
+                    <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-4">
+                      <div className="flex items-center justify-between text-xs font-bold">
+                        <span className="text-[var(--text-secondary)]">
+                          Volume do usuário
+                        </span>
+                        <span className="font-mono-data text-[var(--accent-text)]">
+                          {isLocalMuted ? "Mutado" : `${vol}%`}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={0}
+                        max={200}
+                        step={5}
+                        value={isLocalMuted ? 0 : vol}
+                        onChange={(e) => {
+                          const next = Number(e.target.value);
+                          setPeerVolumes((prev) => ({
+                            ...prev,
+                            [selectedPersonId]: next,
+                          }));
+                          if (next > 0 && isLocalMuted) {
+                            setPeerLocalMuted((prev) => ({
+                              ...prev,
+                              [selectedPersonId]: false,
+                            }));
+                          }
+                        }}
+                        className="w-full accent-[#0066FF] cursor-pointer"
+                      />
+                      <div className="flex items-center justify-between text-[10px] font-mono-data text-[var(--text-muted)]">
+                        <span>0%</span>
+                        <span>100%</span>
+                        <span>200% (Boost)</span>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPeerLocalMuted((prev) => ({
+                            ...prev,
+                            [selectedPersonId]: !prev[selectedPersonId],
+                          }))
+                        }
+                        className={`inline-flex h-9 w-full items-center justify-center gap-2 rounded-full border text-xs font-bold transition cursor-pointer ${
+                          isLocalMuted
+                            ? "border-[var(--status-danger-border)] bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]"
+                            : "border-[var(--border-strong)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-[#0066FF]"
+                        }`}
+                      >
+                        {isLocalMuted ? (
+                          <>
+                            <Volume2 className="h-3.5 w-3.5" />
+                            Desmutar para mim
+                          </>
+                        ) : (
+                          <>
+                            <VolumeX className="h-3.5 w-3.5" />
+                            Mutar para mim
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  ) : null}
+
+                  {/* Moderação do Dono na Voz (Mover / Mutar na sala / Desconectar) */}
+                  {isOwner && voicePeer ? (
+                    <div className="space-y-2.5 border-t border-[var(--border-subtle)] pt-3">
+                      <p className="text-[11px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
+                        Moderação de Voz
+                      </p>
+
+                      {otherVoiceChannels.length > 0 ? (
+                        <div className="space-y-1.5">
+                          <p className="flex items-center gap-1.5 text-xs font-semibold text-[var(--text-secondary)]">
+                            <ArrowRightLeft className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                            Mover para outra sala:
+                          </p>
+                          <div className="flex flex-wrap gap-1.5">
+                            {otherVoiceChannels.map((ch) => (
+                              <button
+                                key={ch.id}
+                                type="button"
+                                onClick={() =>
+                                  void handleModerateVoice(
+                                    selectedPersonId,
+                                    "move",
+                                    { targetChannelId: ch.id }
+                                  )
+                                }
+                                className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 text-xs font-bold hover:border-[#0066FF] hover:text-[var(--accent-text)] cursor-pointer"
+                              >
+                                <Volume2 className="h-3 w-3" />
+                                {ch.name}
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                      ) : null}
+
+                      {!isSelf ? (
+                        <div className="grid grid-cols-2 gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleModerateVoice(
+                                selectedPersonId,
+                                "mute",
+                                { serverMuted: !voicePeer.serverMuted }
+                              )
+                            }
+                            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-xs font-bold hover:border-[#0066FF] cursor-pointer"
+                          >
+                            {voicePeer.serverMuted ? (
+                              <>
+                                <Mic className="h-3.5 w-3.5 text-[var(--status-success-text)]" />
+                                Desmutar sala
+                              </>
+                            ) : (
+                              <>
+                                <MicOff className="h-3.5 w-3.5 text-[var(--status-danger-text)]" />
+                                Mutar na sala
+                              </>
+                            )}
+                          </button>
+
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void handleModerateVoice(
+                                selectedPersonId,
+                                "disconnect"
+                              )
+                            }
+                            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-full border border-[var(--status-danger-border)] bg-[var(--status-danger-soft)] text-xs font-bold text-[var(--status-danger-text)] hover:bg-[#F83A3A] hover:text-white cursor-pointer"
+                          >
+                            <PhoneOff className="h-3.5 w-3.5" />
+                            Desconectar
+                          </button>
+                        </div>
+                      ) : null}
+                    </div>
+                  ) : null}
+
+                  {/* Expulsar do Squad (dono -> outro membro) */}
+                  {isOwner && !isSelf && member ? (
+                    <div className="border-t border-[var(--border-subtle)] pt-3">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          void handleKickMember(selectedPersonId, personName)
+                        }
+                        className="inline-flex h-9 w-full items-center justify-center gap-1.5 rounded-full border border-[var(--status-danger-border)] bg-[var(--status-danger-soft)] text-xs font-bold text-[var(--status-danger-text)] hover:bg-[#F83A3A] hover:text-white cursor-pointer"
+                      >
+                        <UserMinus className="h-3.5 w-3.5" />
+                        Expulsar do squad
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+              </div>
+            );
+          })()
+        : null}
+      {/* Modal: Configurações do Usuário (Perfil, Voz & Áudio, Aparência) */}
+      <UserSettingsModal
+        open={userSettingsOpen}
+        onClose={() => setUserSettingsOpen(false)}
+        user={user}
+        onUserUpdated={(updated) => {
+          setUser(updated);
+          if (activeServerId) void loadServerState(activeServerId);
+          toast("Perfil atualizado!", "success");
+        }}
+        audioSettings={audioSettings}
+        onAudioSettingsChange={handleUpdateAudioSettings}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onLogout={() => void handleLogout()}
+      />
     </div>
   );
 }
