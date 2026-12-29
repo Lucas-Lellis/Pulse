@@ -2,10 +2,14 @@ import { NextResponse } from "next/server";
 import { isSafeLaunchUri } from "@/lib/games-presets";
 import { getSessionUser } from "@/lib/server/auth";
 import { getSql } from "@/lib/server/db";
+import type { MessageReactionDto } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-async function assertChannelAccess(channelId: string, userId: string): Promise<boolean> {
+async function assertChannelAccess(
+  channelId: string,
+  userId: string
+): Promise<boolean> {
   const sql = getSql();
   const rows = await sql`
     SELECT 1
@@ -40,31 +44,80 @@ export async function GET(
       m.content,
       m.game_launch_title,
       m.game_launch_uri,
+      m.reply_to_id,
+      m.edited_at,
       m.created_at,
       u.name AS author_name,
       u.avatar_color AS author_color,
-      u.current_game AS author_game
+      u.current_game AS author_game,
+      rm.content AS reply_content,
+      ru.name AS reply_author_name
     FROM pulse_messages m
     INNER JOIN pulse_users u ON u.id = m.user_id
+    LEFT JOIN pulse_messages rm ON rm.id = m.reply_to_id
+    LEFT JOIN pulse_users ru ON ru.id = rm.user_id
     WHERE m.channel_id = ${channelId}::uuid
     ORDER BY m.created_at DESC
     LIMIT 60
   `;
 
+  const messageIds = rows.map((r) => r.id as string);
+  const reactionsByMessage = new Map<string, MessageReactionDto[]>();
+
+  if (messageIds.length > 0) {
+    const reactRows = await sql`
+      SELECT
+        message_id,
+        emoji,
+        COUNT(*)::int AS count,
+        BOOL_OR(user_id = ${user.id}::uuid) AS reacted_by_me
+      FROM pulse_message_reactions
+      WHERE message_id = ANY(${messageIds}::uuid[])
+      GROUP BY message_id, emoji
+      ORDER BY MIN(created_at) ASC
+    `;
+
+    for (const rr of reactRows) {
+      const msgId = rr.message_id as string;
+      const list = reactionsByMessage.get(msgId) ?? [];
+      list.push({
+        emoji: rr.emoji as string,
+        count: Number(rr.count),
+        reactedByMe: Boolean(rr.reacted_by_me),
+      });
+      reactionsByMessage.set(msgId, list);
+    }
+  }
+
   return NextResponse.json(
     {
-      messages: rows.reverse().map((r) => ({
-        id: r.id as string,
-        channelId: r.channel_id as string,
-        userId: r.user_id as string,
-        authorName: r.author_name as string,
-        authorColor: r.author_color as string,
-        authorGame: (r.author_game as string | null) ?? null,
-        content: r.content as string,
-        gameLaunchTitle: (r.game_launch_title as string | null) ?? null,
-        gameLaunchUri: (r.game_launch_uri as string | null) ?? null,
-        createdAt: String(r.created_at),
-      })),
+      messages: rows.reverse().map((r) => {
+        const msgId = r.id as string;
+        const replyToId = (r.reply_to_id as string | null) ?? null;
+        return {
+          id: msgId,
+          channelId: r.channel_id as string,
+          userId: r.user_id as string,
+          authorName: r.author_name as string,
+          authorColor: r.author_color as string,
+          authorGame: (r.author_game as string | null) ?? null,
+          content: r.content as string,
+          gameLaunchTitle: (r.game_launch_title as string | null) ?? null,
+          gameLaunchUri: (r.game_launch_uri as string | null) ?? null,
+          replyToId,
+          replyTo:
+            replyToId && r.reply_content
+              ? {
+                  id: replyToId,
+                  authorName: (r.reply_author_name as string) ?? "Usuário",
+                  content: String(r.reply_content).slice(0, 120),
+                }
+              : null,
+          editedAt: r.edited_at ? String(r.edited_at) : null,
+          reactions: reactionsByMessage.get(msgId) ?? [],
+          createdAt: String(r.created_at),
+        };
+      }),
     },
     { status: 200 }
   );
@@ -89,6 +142,7 @@ export async function POST(
       content?: string;
       gameLaunchTitle?: string | null;
       gameLaunchUri?: string | null;
+      replyToId?: string | null;
     };
 
     const content = String(body.content ?? "").trim().slice(0, 1500);
@@ -104,15 +158,39 @@ export async function POST(
         ? body.gameLaunchTitle.trim().slice(0, 80)
         : null;
     const gameLaunchUri =
-      typeof body.gameLaunchUri === "string" && isSafeLaunchUri(body.gameLaunchUri)
+      typeof body.gameLaunchUri === "string" &&
+      isSafeLaunchUri(body.gameLaunchUri)
         ? body.gameLaunchUri.trim()
+        : null;
+    const replyToId =
+      typeof body.replyToId === "string" && body.replyToId.trim()
+        ? body.replyToId.trim()
         : null;
 
     const sql = getSql();
+    let replyTo: { id: string; authorName: string; content: string } | null =
+      null;
+    if (replyToId) {
+      const [parent] = await sql`
+        SELECT m.id, m.content, u.name AS author_name
+        FROM pulse_messages m
+        INNER JOIN pulse_users u ON u.id = m.user_id
+        WHERE m.id = ${replyToId}::uuid AND m.channel_id = ${channelId}::uuid
+        LIMIT 1
+      `;
+      if (parent) {
+        replyTo = {
+          id: parent.id as string,
+          authorName: parent.author_name as string,
+          content: String(parent.content).slice(0, 120),
+        };
+      }
+    }
+
     const [created] = await sql`
-      INSERT INTO pulse_messages (channel_id, user_id, content, game_launch_title, game_launch_uri)
-      VALUES (${channelId}::uuid, ${user.id}::uuid, ${content}, ${gameLaunchTitle}, ${gameLaunchUri})
-      RETURNING id, channel_id, user_id, content, game_launch_title, game_launch_uri, created_at
+      INSERT INTO pulse_messages (channel_id, user_id, content, game_launch_title, game_launch_uri, reply_to_id)
+      VALUES (${channelId}::uuid, ${user.id}::uuid, ${content}, ${gameLaunchTitle}, ${gameLaunchUri}, ${replyTo ? replyTo.id : null}::uuid)
+      RETURNING id, channel_id, user_id, content, game_launch_title, game_launch_uri, reply_to_id, edited_at, created_at
     `;
 
     return NextResponse.json(
@@ -127,6 +205,10 @@ export async function POST(
           content: created.content as string,
           gameLaunchTitle: (created.game_launch_title as string | null) ?? null,
           gameLaunchUri: (created.game_launch_uri as string | null) ?? null,
+          replyToId: replyTo?.id ?? null,
+          replyTo,
+          editedAt: null,
+          reactions: [],
           createdAt: String(created.created_at),
         },
       },
@@ -139,4 +221,87 @@ export async function POST(
       { status: 500 }
     );
   }
+}
+
+export async function PATCH(
+  req: Request,
+  context: { params: Promise<{ channelId: string }> }
+) {
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json({ detail: "Não autenticado." }, { status: 401 });
+  }
+
+  const { channelId } = await context.params;
+  if (!(await assertChannelAccess(channelId, user.id))) {
+    return NextResponse.json({ detail: "Acesso negado." }, { status: 403 });
+  }
+
+  const body = (await req.json()) as { messageId?: string; content?: string };
+  const messageId = String(body.messageId ?? "").trim();
+  const content = String(body.content ?? "").trim().slice(0, 1500);
+  if (!messageId || !content) {
+    return NextResponse.json(
+      { detail: "Mensagem e conteúdo são obrigatórios." },
+      { status: 400 }
+    );
+  }
+
+  const sql = getSql();
+  const [updated] = await sql`
+    UPDATE pulse_messages
+    SET content = ${content}, edited_at = now()
+    WHERE id = ${messageId}::uuid
+      AND channel_id = ${channelId}::uuid
+      AND user_id = ${user.id}::uuid
+    RETURNING id, content, edited_at
+  `;
+  if (!updated) {
+    return NextResponse.json(
+      { detail: "Mensagem não encontrada ou sem permissão." },
+      { status: 404 }
+    );
+  }
+
+  return NextResponse.json(
+    {
+      id: updated.id as string,
+      content: updated.content as string,
+      editedAt: String(updated.edited_at),
+    },
+    { status: 200 }
+  );
+}
+
+export async function DELETE(
+  req: Request,
+  context: { params: Promise<{ channelId: string }> }
+) {
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json({ detail: "Não autenticado." }, { status: 401 });
+  }
+
+  const { channelId } = await context.params;
+  if (!(await assertChannelAccess(channelId, user.id))) {
+    return NextResponse.json({ detail: "Acesso negado." }, { status: 403 });
+  }
+
+  const { searchParams } = new URL(req.url);
+  const messageId = searchParams.get("messageId")?.trim();
+  if (!messageId) {
+    return NextResponse.json(
+      { detail: "messageId obrigatório." },
+      { status: 400 }
+    );
+  }
+
+  const sql = getSql();
+  await sql`
+    DELETE FROM pulse_messages
+    WHERE id = ${messageId}::uuid
+      AND channel_id = ${channelId}::uuid
+      AND user_id = ${user.id}::uuid
+  `;
+  return NextResponse.json({ ok: true }, { status: 200 });
 }

@@ -15,27 +15,33 @@ import {
   MicOff,
   Monitor,
   MonitorOff,
+  Pencil,
   PhoneOff,
   Play,
   Plus,
+  Reply,
   Send,
   Sun,
   Moon,
+  Trash2,
   Users,
   Volume2,
   X,
 } from "lucide-react";
-import { GameLauncherModal } from "@/components/game-launcher-modal";
+import { GameHubView } from "@/components/game-hub-view";
 import { usePulse } from "@/components/pulse-providers";
 import type {
   ChannelDto,
   GameShortcutDto,
   MemberDto,
   MessageDto,
+  MessageReactionDto,
   ServerDto,
   VoiceParticipantDto,
 } from "@/lib/types";
 import { PulseVoiceRoom, type RemoteMediaState } from "@/lib/webrtc-room";
+
+const QUICK_REACTIONS = ["🔥", "🎮", "😂", "👍", "❤️"];
 
 function VideoTile({
   stream,
@@ -114,9 +120,14 @@ export function PulseWorkspace() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
 
-  // Jogos
+  // Jogos & Navegação Principal ("server" vs aba individual "games" estilo REDlauncher)
   const [games, setGames] = useState<GameShortcutDto[]>([]);
-  const [launcherOpen, setLauncherOpen] = useState(false);
+  const [viewMode, setViewMode] = useState<"server" | "games">("server");
+
+  // Interatividade do Chat (Responder, Editar, Reações)
+  const [replyingTo, setReplyingTo] = useState<MessageDto | null>(null);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [editingContent, setEditingContent] = useState("");
 
   // Voz & Tela (WebRTC)
   const roomRef = useRef<PulseVoiceRoom | null>(null);
@@ -322,7 +333,7 @@ export function PulseWorkspace() {
     }
   }
 
-  // Enviar mensagem
+  // Enviar mensagem (com suporte a resposta/quote)
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
     if (!activeTextChannelId || !draft.trim() || sending) return;
@@ -333,16 +344,72 @@ export function PulseWorkspace() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ content: draft.trim() }),
+          body: JSON.stringify({
+            content: draft.trim(),
+            replyToId: replyingTo?.id ?? null,
+          }),
         }
       );
       if (res.ok) {
         const data = (await res.json()) as { message: MessageDto };
         setMessages((prev) => [...prev, data.message]);
         setDraft("");
+        setReplyingTo(null);
       }
     } finally {
       setSending(false);
+    }
+  }
+
+  async function handleToggleReaction(messageId: string, emoji: string) {
+    const res = await fetch(`/api/messages/${messageId}/reactions`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ emoji }),
+    });
+    if (!res.ok) return;
+    const data = (await res.json()) as { reactions?: MessageReactionDto[] };
+    if (data.reactions) {
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId ? { ...m, reactions: data.reactions! } : m
+        )
+      );
+    }
+  }
+
+  async function handleSaveEditMessage(messageId: string) {
+    if (!activeTextChannelId || !editingContent.trim()) return;
+    const res = await fetch(`/api/channels/${activeTextChannelId}/messages`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId, content: editingContent.trim() }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { content: string; editedAt: string };
+      setMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? { ...m, content: data.content, editedAt: data.editedAt }
+            : m
+        )
+      );
+      setEditingMessageId(null);
+      setEditingContent("");
+    }
+  }
+
+  async function handleDeleteMessage(messageId: string) {
+    if (!activeTextChannelId) return;
+    const res = await fetch(
+      `/api/channels/${activeTextChannelId}/messages?messageId=${encodeURIComponent(
+        messageId
+      )}`,
+      { method: "DELETE" }
+    );
+    if (res.ok) {
+      setMessages((prev) => prev.filter((m) => m.id !== messageId));
+      toast("Mensagem excluída.", "info");
     }
   }
 
@@ -415,6 +482,7 @@ export function PulseWorkspace() {
       }
       setServers((prev) => [...prev, data.server!]);
       setActiveServerId(data.server.id);
+      setViewMode("server");
       setNewServerName("");
       setServerModalOpen(false);
       toast(`Servidor "${data.server.name}" criado!`, "success");
@@ -436,6 +504,7 @@ export function PulseWorkspace() {
           : [...prev, data.server!]
       );
       setActiveServerId(data.server.id);
+      setViewMode("server");
       setJoinCode("");
       setServerModalOpen(false);
       toast(`Você entrou em "${data.server.name}"!`, "success");
@@ -509,15 +578,26 @@ export function PulseWorkspace() {
         style={{ backgroundColor: "var(--surface-rail)" }}
       >
         <div className="flex flex-col items-center gap-2.5">
-          <img
-            src="/icon.svg?v=1"
-            alt="Pulse"
-            className="h-10 w-10 rounded-2xl shadow-[0_6px_16px_-4px_rgba(0,102,255,0.5)]"
-          />
+          <button
+            type="button"
+            onClick={() => {
+              setViewMode("games");
+              setMobileMenuOpen(false);
+            }}
+            title="Biblioteca de Jogos (Launcher)"
+            aria-label="Abrir Biblioteca de Jogos"
+            className={`relative flex h-11 w-11 items-center justify-center rounded-2xl transition-all cursor-pointer ${
+              viewMode === "games"
+                ? "bg-[#0066FF] text-white ring-2 ring-[#0066FF] ring-offset-2 ring-offset-[var(--surface-rail)] shadow-[0_8px_20px_-4px_rgba(0,102,255,0.65)]"
+                : "bg-[var(--surface-card)] text-[var(--accent-text)] border border-[var(--border-subtle)] hover:border-[#0066FF]"
+            }`}
+          >
+            <Gamepad2 className="h-5 w-5" />
+          </button>
           <div className="h-px w-8 bg-[var(--border-subtle)]" />
 
           {servers.map((srv) => {
-            const active = srv.id === activeServerId;
+            const active = viewMode === "server" && srv.id === activeServerId;
             return (
               <button
                 key={srv.id}
@@ -525,6 +605,7 @@ export function PulseWorkspace() {
                 title={srv.name}
                 onClick={() => {
                   setActiveServerId(srv.id);
+                  setViewMode("server");
                   setMobileMenuOpen(false);
                 }}
                 className={`relative flex h-11 w-11 items-center justify-center rounded-2xl font-display text-sm font-extrabold text-white transition-all cursor-pointer ${
@@ -553,16 +634,6 @@ export function PulseWorkspace() {
         <div className="flex flex-col items-center gap-2">
           <button
             type="button"
-            onClick={() => setLauncherOpen(true)}
-            title="Launcher de Jogos"
-            aria-label="Abrir Launcher de Jogos"
-            className="flex h-11 w-11 items-center justify-center rounded-2xl bg-[#0066FF] text-white shadow-[0_8px_20px_-6px_rgba(0,102,255,0.65)] transition hover:bg-[#1a75ff] cursor-pointer"
-          >
-            <Gamepad2 className="h-5 w-5" />
-          </button>
-
-          <button
-            type="button"
             onClick={toggleTheme}
             title={isDark ? "Modo claro" : "Modo escuro"}
             aria-label="Alternar tema"
@@ -573,8 +644,76 @@ export function PulseWorkspace() {
         </div>
       </aside>
 
-      {/* 2. Sidebar de Canais + Controle de Voz + Perfil */}
-      <aside
+      {/* 2. Conteúdo Principal: Aba Individual de Jogos (REDlauncher) OU Servidor */}
+      {viewMode === "games" ? (
+        <GameHubView
+          games={games}
+          onGamesChange={setGames}
+          onLaunchGame={(g) => void handleLaunchGame(g)}
+          onInviteToChannel={(g) => {
+            void handleInviteGameToChannel(g);
+            setViewMode("server");
+          }}
+          canInviteToChannel={Boolean(activeTextChannelId)}
+          activeChannelName={activeTextChannel?.name ?? null}
+          currentGameTitle={user.currentGame}
+          members={members}
+          onBackToServer={() => setViewMode("server")}
+          hasServers={servers.length > 0}
+        />
+      ) : !activeServer ? (
+        /* Tela inicial limpa quando o usuário ainda não está em nenhum servidor */
+        <main className="flex flex-1 flex-col items-center justify-center p-6 text-center">
+          <div className="impact-card max-w-md space-y-5 p-8">
+            <img
+              src="/icon.svg?v=1"
+              alt="Pulse"
+              className="mx-auto h-14 w-14 rounded-2xl shadow-[0_10px_24px_-6px_rgba(0,102,255,0.55)]"
+            />
+            <div>
+              <h1 className="font-display text-2xl font-extrabold text-[var(--text-primary)]">
+                Bem-vindo ao Pulse, {user.name.split(" ")[0]}
+              </h1>
+              <p className="mt-1.5 text-sm text-[var(--text-muted)]">
+                Crie um servidor para seu grupo, entre usando um código de convite ou abra sua biblioteca de jogos.
+              </p>
+            </div>
+            <div className="grid gap-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setServerModalTab("create");
+                  setServerModalOpen(true);
+                }}
+                className="h-11 w-full rounded-full bg-[#0066FF] text-xs font-extrabold text-white shadow-[0_8px_20px_-6px_rgba(0,102,255,0.6)] hover:bg-[#1a75ff] cursor-pointer"
+              >
+                Criar meu servidor
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setServerModalTab("join");
+                  setServerModalOpen(true);
+                }}
+                className="h-11 w-full rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-xs font-bold text-[var(--text-primary)] hover:border-[#0066FF] cursor-pointer"
+              >
+                Entrar com código de convite
+              </button>
+              <button
+                type="button"
+                onClick={() => setViewMode("games")}
+                className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] text-xs font-bold text-[var(--accent-text)] hover:border-[var(--accent-border)] cursor-pointer"
+              >
+                <Gamepad2 className="h-4 w-4" />
+                Abrir Biblioteca de Jogos
+              </button>
+            </div>
+          </div>
+        </main>
+      ) : (
+        <>
+          {/* 2. Sidebar de Canais + Controle de Voz + Perfil */}
+          <aside
         className={`${
           mobileMenuOpen
             ? "flex fixed inset-y-0 left-[68px] z-40 shadow-2xl"
@@ -872,11 +1011,11 @@ export function PulseWorkspace() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => setLauncherOpen(true)}
+              onClick={() => setViewMode("games")}
               className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#0066FF] px-3.5 text-xs font-bold text-white shadow-[0_6px_16px_-4px_rgba(0,102,255,0.55)] transition hover:bg-[#1a75ff] cursor-pointer"
             >
               <Gamepad2 className="h-3.5 w-3.5" />
-              <span>Iniciar Jogo</span>
+              <span>Jogos ({games.length})</span>
             </button>
           </div>
         </header>
@@ -975,72 +1114,235 @@ export function PulseWorkspace() {
               </p>
             </div>
           ) : (
-            messages.map((m) => (
-              <div key={m.id} className="flex items-start gap-3">
-                <span
-                  className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl text-xs font-extrabold text-white"
-                  style={{ backgroundColor: m.authorColor }}
+            messages.map((m) => {
+              const isMine = m.userId === user.id;
+              const isEditing = editingMessageId === m.id;
+              return (
+                <div
+                  key={m.id}
+                  className="group relative -mx-2 flex items-start gap-3 rounded-2xl px-2.5 py-2 transition-colors hover:bg-[var(--surface-subtle)]/75"
                 >
-                  {m.authorName.charAt(0).toUpperCase()}
-                </span>
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-bold text-[var(--text-primary)]">
-                      {m.authorName}
-                    </span>
-                    {m.authorGame ? (
-                      <span className="rounded-full bg-[var(--status-success-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--status-success-text)]">
-                        Jogando {m.authorGame}
-                      </span>
-                    ) : null}
-                    <span className="font-mono-data text-[10px] text-[var(--text-muted)]">
-                      {new Intl.DateTimeFormat("pt-BR", {
-                        hour: "2-digit",
-                        minute: "2-digit",
-                      }).format(new Date(m.createdAt))}
-                    </span>
-                  </div>
-                  <p className="mt-0.5 text-sm leading-relaxed text-[var(--text-secondary)] break-words">
-                    {m.content}
-                  </p>
-
-                  {/* Card Interativo de Convite de Jogo */}
-                  {m.gameLaunchTitle && m.gameLaunchUri ? (
-                    <div className="mt-2 inline-flex flex-wrap items-center gap-3 rounded-2xl border border-[var(--accent-border)] bg-[var(--surface-card)] p-3">
-                      <div className="flex items-center gap-2">
-                        <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)]">
-                          <Gamepad2 className="h-4 w-4" />
-                        </span>
-                        <div>
-                          <p className="text-xs font-extrabold text-[var(--text-primary)]">
-                            {m.gameLaunchTitle}
-                          </p>
-                          <p className="text-[10px] text-[var(--text-muted)]">
-                            Convite direto do Pulse
-                          </p>
-                        </div>
-                      </div>
+                  {/* Barra de Ações Rápidas no Hover (estilo Discord) */}
+                  <div className="pointer-events-none absolute -top-3 right-2 z-10 flex items-center gap-0.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)] px-1.5 py-0.5 opacity-0 shadow-lg transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+                    {QUICK_REACTIONS.map((emoji) => (
                       <button
+                        key={emoji}
                         type="button"
-                        onClick={() =>
-                          void handleLaunchGame({
-                            title: m.gameLaunchTitle!,
-                            launchUri: m.gameLaunchUri!,
-                          })
-                        }
-                        className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#0066FF] px-3.5 text-xs font-bold text-white hover:bg-[#1a75ff] cursor-pointer"
+                        onClick={() => void handleToggleReaction(m.id, emoji)}
+                        title={`Reagir com ${emoji}`}
+                        className="flex h-7 w-7 items-center justify-center rounded-full text-xs transition hover:bg-[var(--surface-subtle)] active:scale-90 cursor-pointer"
                       >
-                        <Play className="h-3 w-3 fill-current" />
-                        Iniciar jogo
+                        {emoji}
                       </button>
+                    ))}
+                    <div className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
+                    <button
+                      type="button"
+                      onClick={() => setReplyingTo(m)}
+                      title="Responder"
+                      aria-label="Responder mensagem"
+                      className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <Reply className="h-3.5 w-3.5" />
+                    </button>
+                    {isMine ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingMessageId(m.id);
+                            setEditingContent(m.content);
+                          }}
+                          title="Editar mensagem"
+                          aria-label="Editar mensagem"
+                          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <Pencil className="h-3.5 w-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleDeleteMessage(m.id)}
+                          title="Excluir mensagem"
+                          aria-label="Excluir mensagem"
+                          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger-text)] cursor-pointer"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+
+                  <span
+                    className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl text-xs font-extrabold text-white"
+                    style={{ backgroundColor: m.authorColor }}
+                  >
+                    {m.authorName.charAt(0).toUpperCase()}
+                  </span>
+
+                  <div className="min-w-0 flex-1">
+                    {/* Citação de resposta */}
+                    {m.replyTo ? (
+                      <div className="mb-1 flex items-center gap-1.5 rounded-lg border-l-2 border-[#0066FF] bg-[var(--surface-card)]/70 px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                        <Reply className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />
+                        <span className="font-bold text-[var(--text-secondary)]">
+                          {m.replyTo.authorName}:
+                        </span>
+                        <span className="truncate">{m.replyTo.content}</span>
+                      </div>
+                    ) : null}
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-sm font-bold text-[var(--text-primary)]">
+                        {m.authorName}
+                      </span>
+                      {m.authorGame ? (
+                        <span className="rounded-full bg-[var(--status-success-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--status-success-text)]">
+                          Jogando {m.authorGame}
+                        </span>
+                      ) : null}
+                      <span className="font-mono-data text-[10px] text-[var(--text-muted)]">
+                        {new Intl.DateTimeFormat("pt-BR", {
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        }).format(new Date(m.createdAt))}
+                      </span>
+                      {m.editedAt ? (
+                        <span className="text-[10px] text-[var(--text-muted)]">
+                          (editado)
+                        </span>
+                      ) : null}
                     </div>
-                  ) : null}
+
+                    {isEditing ? (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          void handleSaveEditMessage(m.id);
+                        }}
+                        className="mt-1.5 flex items-center gap-2"
+                      >
+                        <input
+                          type="text"
+                          value={editingContent}
+                          onChange={(e) => setEditingContent(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") {
+                              setEditingMessageId(null);
+                              setEditingContent("");
+                            }
+                          }}
+                          autoFocus
+                          className="h-9 flex-1 rounded-xl border border-[#0066FF] bg-[var(--surface-card)] px-3 text-sm text-[var(--text-primary)] focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="h-9 rounded-full bg-[#0066FF] px-3.5 text-xs font-bold text-white cursor-pointer"
+                        >
+                          Salvar
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingMessageId(null);
+                            setEditingContent("");
+                          }}
+                          className="h-9 rounded-full border border-[var(--border-subtle)] px-3 text-xs font-bold text-[var(--text-muted)] cursor-pointer"
+                        >
+                          Cancelar
+                        </button>
+                      </form>
+                    ) : (
+                      <p className="mt-0.5 text-sm leading-relaxed text-[var(--text-secondary)] break-words">
+                        {m.content}
+                      </p>
+                    )}
+
+                    {/* Card Interativo de Convite de Jogo */}
+                    {m.gameLaunchTitle && m.gameLaunchUri ? (
+                      <div className="mt-2 inline-flex flex-wrap items-center gap-3 rounded-2xl border border-[var(--accent-border)] bg-[var(--surface-card)] p-3">
+                        <div className="flex items-center gap-2">
+                          <span className="flex h-8 w-8 items-center justify-center rounded-xl bg-[var(--accent-soft)] text-[var(--accent-text)]">
+                            <Gamepad2 className="h-4 w-4" />
+                          </span>
+                          <div>
+                            <p className="text-xs font-extrabold text-[var(--text-primary)]">
+                              {m.gameLaunchTitle}
+                            </p>
+                            <p className="text-[10px] text-[var(--text-muted)]">
+                              Convite direto do Pulse
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleLaunchGame({
+                              title: m.gameLaunchTitle!,
+                              launchUri: m.gameLaunchUri!,
+                            })
+                          }
+                          className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#0066FF] px-3.5 text-xs font-bold text-white hover:bg-[#1a75ff] cursor-pointer"
+                        >
+                          <Play className="h-3 w-3 fill-current" />
+                          Iniciar jogo
+                        </button>
+                      </div>
+                    ) : null}
+
+                    {/* Reações da Mensagem */}
+                    {m.reactions && m.reactions.length > 0 ? (
+                      <div className="mt-1.5 flex flex-wrap gap-1.5">
+                        {m.reactions.map((rx) => (
+                          <button
+                            key={rx.emoji}
+                            type="button"
+                            onClick={() =>
+                              void handleToggleReaction(m.id, rx.emoji)
+                            }
+                            className={`inline-flex h-6 items-center gap-1 rounded-full border px-2 text-xs font-bold transition cursor-pointer ${
+                              rx.reactedByMe
+                                ? "border-[#0066FF] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                                : "border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:border-[var(--border-strong)]"
+                            }`}
+                          >
+                            <span>{rx.emoji}</span>
+                            <span className="font-mono-data text-[10px]">
+                              {rx.count}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
                 </div>
-              </div>
-            ))
+              );
+            })
           )}
           <div ref={chatEndRef} />
         </div>
+
+        {/* Barra de Resposta (quando respondendo alguém) */}
+        {replyingTo ? (
+          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-4 py-2 text-xs">
+            <div className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]">
+              <Reply className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+              <span className="shrink-0 font-bold text-[var(--text-primary)]">
+                Respondendo a {replyingTo.authorName}
+              </span>
+              <span className="truncate text-[var(--text-muted)]">
+                {replyingTo.content}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setReplyingTo(null)}
+              aria-label="Cancelar resposta"
+              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ) : null}
 
         {/* Barra de Envio de Mensagem */}
         <form
@@ -1110,6 +1412,8 @@ export function PulseWorkspace() {
           ))}
         </ul>
       </aside>
+        </>
+      )}
 
       {/* Modal: Criar ou Entrar em Servidor */}
       {serverModalOpen ? (
@@ -1231,17 +1535,6 @@ export function PulseWorkspace() {
           </div>
         </div>
       ) : null}
-
-      {/* Modal: Launcher de Jogos */}
-      <GameLauncherModal
-        open={launcherOpen}
-        onClose={() => setLauncherOpen(false)}
-        games={games}
-        onGamesChange={setGames}
-        onLaunchGame={(g) => void handleLaunchGame(g)}
-        onInviteToChannel={(g) => void handleInviteGameToChannel(g)}
-        canInviteToChannel={Boolean(activeTextChannelId)}
-      />
     </div>
   );
 }

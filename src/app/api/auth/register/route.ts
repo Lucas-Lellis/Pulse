@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { getSql } from "@/lib/server/db";
 import {
   attachSessionCookie,
-  generateInviteCode,
   hashPassword,
   isValidEmail,
   normalizeEmail,
@@ -65,50 +64,8 @@ export async function POST(req: Request) {
 
     const userId = created.id as string;
 
-    // Cria servidor inicial pronto para usar + canais padrão
-    const [srv] = await sql`
-      INSERT INTO pulse_servers (name, icon_color, invite_code, owner_id)
-      VALUES (${`Squad de ${name.split(" ")[0]}`}, ${avatarColor}, ${generateInviteCode()}, ${userId}::uuid)
-      RETURNING id
-    `;
-    const serverId = srv.id as string;
-
-    await sql`
-      INSERT INTO pulse_server_members (server_id, user_id, role)
-      VALUES (${serverId}::uuid, ${userId}::uuid, 'owner')
-    `;
-
-    const [generalCh] = await sql`
-      INSERT INTO pulse_channels (server_id, name, type, position)
-      VALUES (${serverId}::uuid, 'geral', 'text', 0)
-      RETURNING id
-    `;
-    await sql`
-      INSERT INTO pulse_channels (server_id, name, type, position)
-      VALUES
-        (${serverId}::uuid, 'jogos-e-builds', 'text', 1),
-        (${serverId}::uuid, 'Lobby', 'voice', 2),
-        (${serverId}::uuid, 'Squad / Tela', 'voice', 3)
-    `;
-
-    await sql`
-      INSERT INTO pulse_messages (channel_id, user_id, content)
-      VALUES (
-        ${generalCh.id as string}::uuid,
-        ${userId}::uuid,
-        'Bem-vindo ao Pulse! Compartilhe o código de convite com seus amigos, entre na call de voz ou inicie um jogo pela aba Jogos.'
-      )
-    `;
-
-    // Jogos iniciais na biblioteca do usuário
-    await sql`
-      INSERT INTO pulse_game_shortcuts (user_id, title, platform, launch_uri, accent_color, steam_app_id)
-      VALUES
-        (${userId}::uuid, 'The Witcher 3: Wild Hunt', 'steam', 'steam://rungameid/292030', '#F83A3A', '292030'),
-        (${userId}::uuid, 'Counter-Strike 2', 'steam', 'steam://rungameid/730', '#F59E0B', '730'),
-        (${userId}::uuid, 'Monster Hunter: World', 'steam', 'steam://rungameid/582010', '#22C55E', '582010')
-    `;
-
+    // Conta nova começa limpa: o usuário escolhe se quer criar um servidor,
+    // entrar em um existente com código de convite e adicionar apenas os jogos que joga.
     const res = NextResponse.json(
       {
         user: {

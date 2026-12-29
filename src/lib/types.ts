@@ -34,6 +34,18 @@ export interface ChannelDto {
   position: number;
 }
 
+export interface MessageReactionDto {
+  emoji: string;
+  count: number;
+  reactedByMe: boolean;
+}
+
+export interface MessageReplyPreviewDto {
+  id: string;
+  authorName: string;
+  content: string;
+}
+
 export interface MessageDto {
   id: string;
   channelId: string;
@@ -44,6 +56,10 @@ export interface MessageDto {
   content: string;
   gameLaunchTitle: string | null;
   gameLaunchUri: string | null;
+  replyToId: string | null;
+  replyTo: MessageReplyPreviewDto | null;
+  editedAt: string | null;
+  reactions: MessageReactionDto[];
   createdAt: string;
 }
 
@@ -74,4 +90,16 @@ export interface GameShortcutDto {
   launchUri: string;
   accentColor: string;
   steamAppId?: string | null;
+  heroUrl?: string | null;
+  coverUrl?: string | null;
+  notes?: string;
+  lastPlayedAt?: string | null;
+}
+
+export interface SteamSearchResult {
+  appId: string;
+  title: string;
+  coverUrl: string;
+  heroUrl: string;
+  iconUrl: string;
 }
