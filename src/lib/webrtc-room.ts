@@ -19,10 +19,17 @@ const ICE_SERVERS: RTCIceServer[] = [
   },
 ];
 
+export interface ScreenShareOptions {
+  resolution: "720p" | "1080p";
+  fps: 30 | 60;
+  withAudio: boolean;
+}
+
 export interface RemoteMediaState {
   userId: string;
   audioStream: MediaStream | null;
   screenStream: MediaStream | null;
+  screenAudioStream?: MediaStream | null;
   connectionState: "connecting" | "connected" | "failed";
 }
 
@@ -189,27 +196,75 @@ export class PulseVoiceRoom {
     }
   }
 
-  async startScreenShare(): Promise<boolean> {
+  private currentShareOpts: ScreenShareOptions = {
+    resolution: "1080p",
+    fps: 60,
+    withAudio: true,
+  };
+
+  async startScreenShare(
+    opts: ScreenShareOptions = { resolution: "1080p", fps: 60, withAudio: true }
+  ): Promise<boolean> {
     if (!navigator.mediaDevices?.getDisplayMedia) return false;
+    this.currentShareOpts = opts;
+    const width = opts.resolution === "1080p" ? 1920 : 1280;
+    const height = opts.resolution === "1080p" ? 1080 : 720;
+    const maxBitrate =
+      opts.resolution === "1080p"
+        ? opts.fps === 60
+          ? 6_500_000
+          : 4_200_000
+        : opts.fps === 60
+        ? 3_800_000
+        : 2_400_000;
+
     try {
       const stream = await navigator.mediaDevices.getDisplayMedia({
-        video: { frameRate: { ideal: 30, max: 60 } },
-        audio: true,
+        video: {
+          width: { ideal: width, max: 1920 },
+          height: { ideal: height, max: 1080 },
+          frameRate: { ideal: opts.fps, max: opts.fps },
+        },
+        audio: opts.withAudio
+          ? {
+              echoCancellation: false,
+              noiseSuppression: false,
+              autoGainControl: false,
+            }
+          : false,
       });
       this.localScreen = stream;
       this.onLocalScreenChange(stream);
 
       const videoTrack = stream.getVideoTracks()[0];
       if (videoTrack) {
+        if ("contentHint" in videoTrack) {
+          videoTrack.contentHint = opts.fps === 60 ? "motion" : "detail";
+        }
         videoTrack.addEventListener("ended", () => {
           void this.stopScreenShare();
         });
       }
 
-      // Adiciona tracks da tela nas conexões ativas e renegocia
+      // Adiciona tracks da tela nas conexões ativas, aplica bitrate 1080p 30/60fps e renegocia
       for (const [peerId, pc] of this.peers.entries()) {
         for (const track of stream.getTracks()) {
-          pc.addTrack(track, stream);
+          const sender = pc.addTrack(track, stream);
+          if (track.kind === "video") {
+            try {
+              const params = sender.getParameters();
+              if (!params.encodings || params.encodings.length === 0) {
+                params.encodings = [{}];
+              }
+              params.encodings[0].maxBitrate = maxBitrate;
+              params.encodings[0].maxFramerate = opts.fps;
+              params.degradationPreference =
+                opts.fps === 60 ? "maintain-framerate" : "maintain-resolution";
+              await sender.setParameters(params);
+            } catch {
+              // navegador não suporta ajuste dinâmico de parâmetros
+            }
+          }
         }
         await this.renegotiate(peerId, pc);
       }
@@ -440,9 +495,19 @@ export class PulseVoiceRoom {
     return pc;
   }
 
+  private enhanceOpusSdp(sdp?: string): string | undefined {
+    if (!sdp) return sdp;
+    // Garante Opus limpo com FEC (proteção contra perda de pacotes) + DTX + 64kbps
+    return sdp.replace(
+      /(a=fmtp:\d+ minptime=10;useinbandfec=1)(?!.*usedtx)/g,
+      "$1;usedtx=1;maxaveragebitrate=64000"
+    );
+  }
+
   private async renegotiate(peerId: string, pc: RTCPeerConnection) {
     try {
       const offer = await pc.createOffer();
+      offer.sdp = this.enhanceOpusSdp(offer.sdp);
       await pc.setLocalDescription(offer);
       await this.sendSignal(peerId, "offer", offer);
     } catch {

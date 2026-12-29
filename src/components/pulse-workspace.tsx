@@ -10,7 +10,6 @@ import {
   HeadphoneOff,
   Headphones,
   LogOut,
-  Maximize2,
   Menu,
   Mic,
   MicOff,
@@ -22,6 +21,7 @@ import {
   Plus,
   RefreshCw,
   Reply,
+  Search,
   Send,
   Settings,
   Sun,
@@ -35,7 +35,9 @@ import {
 } from "lucide-react";
 import { GameHubView } from "@/components/game-hub-view";
 import { usePulse } from "@/components/pulse-providers";
+import { ScreenShareModal } from "@/components/screen-share-modal";
 import { UserSettingsModal } from "@/components/user-settings-modal";
+import { VoiceStagePanel } from "@/components/voice-stage-panel";
 import {
   DEFAULT_AUDIO_SETTINGS,
   loadAudioSettings,
@@ -51,51 +53,16 @@ import type {
   ServerDto,
   VoiceParticipantDto,
 } from "@/lib/types";
-import { PulseVoiceRoom, type RemoteMediaState } from "@/lib/webrtc-room";
+import {
+  createPulseVoiceSession,
+  type VoiceSessionController,
+} from "@/lib/voice-engine";
+import type {
+  RemoteMediaState,
+  ScreenShareOptions,
+} from "@/lib/webrtc-room";
 
 const QUICK_REACTIONS = ["🔥", "🎮", "😂", "👍", "❤️"];
-
-function VideoTile({
-  stream,
-  label,
-  muted = false,
-}: {
-  stream: MediaStream;
-  label: string;
-  muted?: boolean;
-}) {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  useEffect(() => {
-    if (videoRef.current) {
-      videoRef.current.srcObject = stream;
-    }
-  }, [stream]);
-
-  return (
-    <div className="relative overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-black">
-      <video
-        ref={videoRef}
-        autoPlay
-        playsInline
-        muted={muted}
-        className="max-h-[420px] w-full object-contain"
-      />
-      <div className="absolute right-2 bottom-2 left-2 flex items-center justify-between gap-2">
-        <span className="rounded-full bg-black/75 px-3 py-1 text-xs font-bold text-white">
-          Tela de {label}
-        </span>
-        <button
-          type="button"
-          onClick={() => videoRef.current?.requestFullscreen?.()}
-          aria-label="Tela cheia"
-          className="flex h-8 w-8 items-center justify-center rounded-full bg-black/75 text-white hover:bg-[#0066FF] cursor-pointer"
-        >
-          <Maximize2 className="h-3.5 w-3.5" />
-        </button>
-      </div>
-    </div>
-  );
-}
 
 function SpeakingBars({ active }: { active: boolean }) {
   if (!active) return null;
@@ -330,8 +297,9 @@ export function PulseWorkspace() {
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingContent, setEditingContent] = useState("");
 
-  // Voz & Tela (WebRTC)
-  const roomRef = useRef<PulseVoiceRoom | null>(null);
+  // Voz & Tela (Engine Híbrido LiveKit SFU + WebRTC P2P HD)
+  const roomRef = useRef<VoiceSessionController | null>(null);
+  const [voiceEngineMode, setVoiceEngineMode] = useState<"sfu" | "p2p">("p2p");
   const [activeVoiceChannelId, setActiveVoiceChannelId] = useState<
     string | null
   >(null);
@@ -342,6 +310,11 @@ export function PulseWorkspace() {
   const [speakingPeers, setSpeakingPeers] = useState<Record<string, boolean>>(
     {}
   );
+  const [goLiveModalOpen, setGoLiveModalOpen] = useState(false);
+
+  // Layout Ajustável & Busca no Chat
+  const [showMembers, setShowMembers] = useState(true);
+  const [chatSearch, setChatSearch] = useState("");
 
   // Modais Servidor / Canal + Drawer Mobile
   const [serverModalOpen, setServerModalOpen] = useState(false);
@@ -503,7 +476,7 @@ export function PulseWorkspace() {
       roomRef.current = null;
     }
 
-    const room = new PulseVoiceRoom({
+    const room = await createPulseVoiceSession({
       channelId,
       myUserId: user.id,
       audioSettings,
@@ -531,14 +504,23 @@ export function PulseWorkspace() {
           prev[user.id] === speaking ? prev : { ...prev, [user.id]: speaking }
         );
       },
+      onRemoteSpeakingMap: (map) => {
+        setSpeakingPeers((prev) => ({ ...prev, ...map }));
+      },
     });
 
     roomRef.current = room;
+    setVoiceEngineMode(room.mode);
     setActiveVoiceChannelId(channelId);
     setMuted(false);
     setDeafened(false);
     await room.join();
-    toast("Conectado ao canal de voz!", "success");
+    toast(
+      room.mode === "sfu"
+        ? "Conectado via SFU Pro (alta escala)!"
+        : "Conectado ao canal de voz!",
+      "success"
+    );
   }
 
   async function handleLeaveVoice() {
@@ -567,18 +549,29 @@ export function PulseWorkspace() {
     roomRef.current?.setDeafened(next);
   }
 
+  async function handleStartScreenShareWithOpts(opts: ScreenShareOptions) {
+    if (!roomRef.current) return;
+    const ok = await roomRef.current.startScreenShare(opts);
+    if (ok) {
+      toast(
+        `Transmitindo tela em ${opts.resolution} · ${opts.fps} FPS!`,
+        "success"
+      );
+    } else {
+      toast(
+        "Compartilhamento cancelado ou não suportado neste dispositivo.",
+        "info"
+      );
+    }
+  }
+
   async function handleToggleScreenShare() {
     if (!roomRef.current) return;
     if (localScreen) {
       await roomRef.current.stopScreenShare();
       toast("Compartilhamento de tela encerrado.", "info");
     } else {
-      const ok = await roomRef.current.startScreenShare();
-      if (ok) {
-        toast("Compartilhando tela com a sala!", "success");
-      } else {
-        toast("Compartilhamento cancelado ou não suportado neste dispositivo.", "info");
-      }
+      setGoLiveModalOpen(true);
     }
   }
 
@@ -945,35 +938,52 @@ export function PulseWorkspace() {
     [voiceParticipants, activeVoiceChannelId]
   );
 
-  const remoteScreens = remotes.filter((r) => r.screenStream);
+  const filteredMessages = useMemo(() => {
+    const q = chatSearch.trim().toLowerCase();
+    if (!q) return messages;
+    return messages.filter(
+      (m) =>
+        m.content.toLowerCase().includes(q) ||
+        m.authorName.toLowerCase().includes(q)
+    );
+  }, [messages, chatSearch]);
 
   if (!user) return null;
 
   return (
     <div className="flex h-[100dvh] w-full overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]">
-      {/* Áudio remoto oculto dos peers na call (com volume individual 0–200%, volume geral, saída e detecção de fala) */}
-      {remotes.map((r) =>
-        r.audioStream ? (
-          <RemoteAudioPlayer
-            key={r.userId}
-            stream={r.audioStream}
-            deafened={deafened}
-            volumePct={Math.round(
-              ((peerVolumes[r.userId] ?? 100) * audioSettings.masterVolume) /
-                100
-            )}
-            localMuted={Boolean(peerLocalMuted[r.userId])}
-            outputDeviceId={audioSettings.outputDeviceId}
-            onSpeakingChange={(speaking) =>
-              setSpeakingPeers((prev) =>
-                prev[r.userId] === speaking
-                  ? prev
-                  : { ...prev, [r.userId]: speaking }
-              )
-            }
-          />
-        ) : null
-      )}
+      {/* Áudio remoto oculto dos peers na call + áudio de telas compartilhadas (SFU) */}
+      {remotes.map((r) => (
+        <span key={r.userId} className="hidden">
+          {r.audioStream ? (
+            <RemoteAudioPlayer
+              stream={r.audioStream}
+              deafened={deafened}
+              volumePct={Math.round(
+                ((peerVolumes[r.userId] ?? 100) * audioSettings.masterVolume) /
+                  100
+              )}
+              localMuted={Boolean(peerLocalMuted[r.userId])}
+              outputDeviceId={audioSettings.outputDeviceId}
+              onSpeakingChange={(speaking) =>
+                setSpeakingPeers((prev) =>
+                  prev[r.userId] === speaking
+                    ? prev
+                    : { ...prev, [r.userId]: speaking }
+                )
+              }
+            />
+          ) : null}
+          {r.screenAudioStream ? (
+            <RemoteAudioPlayer
+              stream={r.screenAudioStream}
+              deafened={deafened}
+              volumePct={audioSettings.masterVolume}
+              outputDeviceId={audioSettings.outputDeviceId}
+            />
+          ) : null}
+        </span>
+      ))}
 
       {/* 1. Rail de Servidores (Desktop + Mobile Drawer) */}
       <aside
@@ -1518,6 +1528,17 @@ export function PulseWorkspace() {
           </div>
 
           <div className="flex items-center gap-2">
+            <div className="relative hidden sm:block">
+              <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
+              <input
+                type="search"
+                value={chatSearch}
+                onChange={(e) => setChatSearch(e.target.value)}
+                placeholder="Buscar no canal..."
+                className="h-9 w-44 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] pr-3 pl-8 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-all focus:w-56 focus:border-[#0066FF] focus:outline-none"
+              />
+            </div>
+
             <button
               type="button"
               onClick={() => setViewMode("games")}
@@ -1526,175 +1547,97 @@ export function PulseWorkspace() {
               <Gamepad2 className="h-3.5 w-3.5" />
               <span>Jogos ({games.length})</span>
             </button>
+
+            <button
+              type="button"
+              onClick={() => setShowMembers((prev) => !prev)}
+              title={showMembers ? "Ocultar membros" : "Mostrar membros"}
+              aria-label="Alternar lista de membros"
+              className={`hidden h-9 w-9 items-center justify-center rounded-full border transition xl:flex cursor-pointer ${
+                showMembers
+                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                  : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Users className="h-4 w-4" />
+            </button>
           </div>
         </header>
 
-        {/* Palco de Voz & Compartilhamento de Tela (quando na call) */}
+        {/* Palco de Voz & Transmissão 1080p 30/60fps Ajustável */}
         {activeVoiceChannel ? (
-          <section className="border-b border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-4">
-            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Volume2 className="h-4 w-4 text-[var(--status-success-text)]" />
-                <span className="text-xs font-extrabold text-[var(--text-primary)]">
-                  Sala de Voz: {activeVoiceChannel.name} ({activeVoicePeers.length})
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => void handleToggleScreenShare()}
-                className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-bold cursor-pointer ${
-                  localScreen
-                    ? "bg-[#F83A3A] text-white"
-                    : "border border-[var(--border-strong)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-[#0066FF]"
-                }`}
-              >
-                {localScreen ? (
-                  <>
-                    <MonitorOff className="h-3.5 w-3.5" />
-                    Parar Tela
-                  </>
-                ) : (
-                  <>
-                    <Monitor className="h-3.5 w-3.5 text-[var(--accent-text)]" />
-                    Compartilhar Tela / Jogo
-                  </>
-                )}
-              </button>
-            </div>
-
-            {/* Streams de Tela Compartilhada */}
-            {localScreen || remoteScreens.length > 0 ? (
-              <div className="mb-3 grid gap-3 md:grid-cols-2">
-                {localScreen ? (
-                  <VideoTile
-                    stream={localScreen}
-                    label={`${user.name} (Você)`}
-                    muted
-                  />
-                ) : null}
-                {remoteScreens.map((r) => {
-                  const p = activeVoicePeers.find((x) => x.userId === r.userId);
-                  return r.screenStream ? (
-                    <VideoTile
-                      key={r.userId}
-                      stream={r.screenStream}
-                      label={p?.name ?? "Amigo"}
-                    />
-                  ) : null;
-                })}
-              </div>
-            ) : null}
-
-            {/* Cards de Participantes com indicador visual forte de fala, escuta e status da conexão */}
-            <div className="flex flex-wrap gap-2.5">
-              {activeVoicePeers.map((p) => {
-                const isSpeaking = Boolean(speakingPeers[p.userId]);
-                const isMe = p.userId === user.id;
-                const remoteState = !isMe
-                  ? remotes.find((r) => r.userId === p.userId)
-                  : null;
-                return (
-                  <button
-                    key={p.userId}
-                    type="button"
-                    onClick={() => setSelectedPersonId(p.userId)}
-                    title="Clique para ajustar som, mutar ou mover"
-                    className={`flex items-center gap-2.5 rounded-2xl border py-2 pr-3.5 pl-2.5 text-left text-xs font-bold transition-all cursor-pointer ${
-                      isSpeaking
-                        ? "border-[#22C55E] bg-[#22C55E]/15 text-white shadow-[0_0_20px_-4px_rgba(34,197,94,0.65)]"
-                        : "border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-[#0066FF]"
-                    }`}
-                  >
-                    <span
-                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-extrabold text-white transition-all ${
-                        isSpeaking
-                          ? "ring-2 ring-[#22C55E] ring-offset-2 ring-offset-[var(--surface-card)] shadow-[0_0_14px_rgba(34,197,94,0.85)]"
-                          : ""
-                      }`}
-                      style={{ backgroundColor: p.avatarColor }}
-                    >
-                      {p.name.charAt(0).toUpperCase()}
-                    </span>
-
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate">{p.name}</span>
-                        {peerVolumes[p.userId] !== undefined &&
-                        peerVolumes[p.userId] !== 100 ? (
-                          <span className="font-mono-data text-[10px] text-[var(--accent-text)]">
-                            {peerVolumes[p.userId]}%
-                          </span>
-                        ) : null}
-                      </div>
-                      <p
-                        className={`text-[10px] font-bold ${
-                          isSpeaking
-                            ? "text-[#4ade80]"
-                            : p.muted
-                            ? "text-[var(--status-danger-text)]"
-                            : remoteState?.connectionState === "failed"
-                            ? "text-[var(--status-danger-text)]"
-                            : !isMe &&
-                              (!remoteState ||
-                                remoteState.connectionState === "connecting")
-                            ? "text-[var(--status-warning-text)]"
-                            : "text-[var(--text-muted)]"
-                        }`}
-                      >
-                        {isSpeaking
-                          ? isMe
-                            ? "Falando..."
-                            : "Ouvindo agora"
-                          : p.muted
-                          ? "Mutado"
-                          : isMe
-                          ? "Microfone pronto"
-                          : remoteState?.connectionState === "failed"
-                          ? "Reconectando áudio..."
-                          : remoteState?.connectionState === "connected" ||
-                            remoteState?.audioStream
-                          ? "Áudio conectado"
-                          : "Conectando áudio..."}
-                      </p>
-                    </div>
-
-                    <div className="ml-1 flex items-center gap-1">
-                      <SpeakingBars active={isSpeaking} />
-                      {peerLocalMuted[p.userId] ? (
-                        <VolumeX className="h-3.5 w-3.5 text-[var(--status-warning-text)]" />
-                      ) : null}
-                      {p.muted ? (
-                        <MicOff className="h-3.5 w-3.5 text-[var(--status-danger-text)]" />
-                      ) : null}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </section>
+          <VoiceStagePanel
+            channel={activeVoiceChannel}
+            myUserId={user.id}
+            myName={user.name}
+            engineMode={voiceEngineMode}
+            peers={activeVoicePeers}
+            remotes={remotes}
+            speakingPeers={speakingPeers}
+            peerVolumes={peerVolumes}
+            peerLocalMuted={peerLocalMuted}
+            localScreen={localScreen}
+            onOpenGoLive={() => setGoLiveModalOpen(true)}
+            onStopScreenShare={() => void handleToggleScreenShare()}
+            onSelectPerson={setSelectedPersonId}
+          />
         ) : null}
 
-        {/* Feed de Mensagens */}
-        <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4 sm:px-6">
-          {messages.length === 0 ? (
+        {/* Feed de Mensagens (agrupadas estilo Discord + separador de data + busca) */}
+        <div className="flex-1 space-y-1 overflow-y-auto px-4 py-4 sm:px-6">
+          {filteredMessages.length === 0 ? (
             <div className="flex h-full flex-col items-center justify-center text-center text-xs text-[var(--text-muted)]">
               <Hash className="mb-2 h-8 w-8 opacity-30" />
               <p className="font-bold text-[var(--text-secondary)]">
-                Nenhuma mensagem ainda em #{activeTextChannel?.name ?? "geral"}
+                {chatSearch.trim()
+                  ? `Nenhum resultado para "${chatSearch.trim()}"`
+                  : `Nenhuma mensagem ainda em #${activeTextChannel?.name ?? "geral"}`}
               </p>
               <p className="mt-1">
-                Mande um oi ou clique em <strong>Iniciar Jogo</strong> para chamar seu squad!
+                {chatSearch.trim()
+                  ? "Tente outro termo ou limpe a busca."
+                  : "Mande um oi ou abra a aba Jogos para chamar seu squad!"}
               </p>
             </div>
           ) : (
-            messages.map((m) => {
+            filteredMessages.map((m, idx) => {
               const isMine = m.userId === user.id;
               const isEditing = editingMessageId === m.id;
+              const prev = idx > 0 ? filteredMessages[idx - 1] : null;
+              const msgDate = new Date(m.createdAt);
+              const prevDate = prev ? new Date(prev.createdAt) : null;
+              const showDateDivider =
+                !prevDate ||
+                msgDate.toDateString() !== prevDate.toDateString();
+              const isGrouped =
+                !showDateDivider &&
+                Boolean(prev) &&
+                prev!.userId === m.userId &&
+                !m.replyTo &&
+                msgDate.getTime() - prevDate!.getTime() < 5 * 60 * 1000;
+              const dateLabel =
+                msgDate.toDateString() === new Date().toDateString()
+                  ? "Hoje"
+                  : new Intl.DateTimeFormat("pt-BR", {
+                      day: "2-digit",
+                      month: "short",
+                    }).format(msgDate);
               return (
-                <div
-                  key={m.id}
-                  className="group relative -mx-2 flex items-start gap-3 rounded-2xl px-2.5 py-2 transition-colors hover:bg-[var(--surface-subtle)]/75"
-                >
+                <div key={m.id}>
+                  {showDateDivider ? (
+                    <div className="my-3 flex items-center gap-3">
+                      <div className="h-px flex-1 bg-[var(--border-subtle)]" />
+                      <span className="font-mono-data text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
+                        {dateLabel}
+                      </span>
+                      <div className="h-px flex-1 bg-[var(--border-subtle)]" />
+                    </div>
+                  ) : null}
+                  <div
+                    className={`group relative -mx-2 flex items-start gap-3 rounded-2xl px-2.5 transition-colors hover:bg-[var(--surface-subtle)]/75 ${
+                      isGrouped ? "py-0.5" : "mt-2 py-1.5"
+                    }`}
+                  >
                   {/* Barra de Ações Rápidas no Hover (estilo Discord) */}
                   <div className="pointer-events-none absolute -top-3 right-2 z-10 flex items-center gap-0.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)] px-1.5 py-0.5 opacity-0 shadow-lg transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
                     {QUICK_REACTIONS.map((emoji) => (
@@ -1745,12 +1688,21 @@ export function PulseWorkspace() {
                     ) : null}
                   </div>
 
-                  <span
-                    className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl text-xs font-extrabold text-white"
-                    style={{ backgroundColor: m.authorColor }}
-                  >
-                    {m.authorName.charAt(0).toUpperCase()}
-                  </span>
+                  {isGrouped ? (
+                    <span className="mt-1 w-9 shrink-0 text-right font-mono-data text-[9px] text-[var(--text-muted)] opacity-0 group-hover:opacity-100">
+                      {new Intl.DateTimeFormat("pt-BR", {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      }).format(msgDate)}
+                    </span>
+                  ) : (
+                    <span
+                      className="mt-0.5 flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl text-xs font-extrabold text-white"
+                      style={{ backgroundColor: m.authorColor }}
+                    >
+                      {m.authorName.charAt(0).toUpperCase()}
+                    </span>
+                  )}
 
                   <div className="min-w-0 flex-1">
                     {/* Citação de resposta */}
@@ -1764,27 +1716,29 @@ export function PulseWorkspace() {
                       </div>
                     ) : null}
 
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-bold text-[var(--text-primary)]">
-                        {m.authorName}
-                      </span>
-                      {m.authorGame ? (
-                        <span className="rounded-full bg-[var(--status-success-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--status-success-text)]">
-                          Jogando {m.authorGame}
+                    {!isGrouped ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-sm font-bold text-[var(--text-primary)]">
+                          {m.authorName}
                         </span>
-                      ) : null}
-                      <span className="font-mono-data text-[10px] text-[var(--text-muted)]">
-                        {new Intl.DateTimeFormat("pt-BR", {
-                          hour: "2-digit",
-                          minute: "2-digit",
-                        }).format(new Date(m.createdAt))}
-                      </span>
-                      {m.editedAt ? (
-                        <span className="text-[10px] text-[var(--text-muted)]">
-                          (editado)
+                        {m.authorGame ? (
+                          <span className="rounded-full bg-[var(--status-success-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--status-success-text)]">
+                            Jogando {m.authorGame}
+                          </span>
+                        ) : null}
+                        <span className="font-mono-data text-[10px] text-[var(--text-muted)]">
+                          {new Intl.DateTimeFormat("pt-BR", {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          }).format(msgDate)}
                         </span>
-                      ) : null}
-                    </div>
+                        {m.editedAt ? (
+                          <span className="text-[10px] text-[var(--text-muted)]">
+                            (editado)
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
 
                     {isEditing ? (
                       <form
@@ -1888,6 +1842,7 @@ export function PulseWorkspace() {
                     ) : null}
                   </div>
                 </div>
+                </div>
               );
             })
           )}
@@ -1940,8 +1895,9 @@ export function PulseWorkspace() {
         </form>
       </div>
 
-      {/* 4. Coluna Direita: Membros do Servidor (Desktop) */}
-      <aside className="hidden w-56 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--surface-subtle)] xl:flex">
+      {/* 4. Coluna Direita: Membros do Servidor (Ajustável - Mostrar/Ocultar) */}
+      {showMembers ? (
+        <aside className="hidden w-56 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--surface-subtle)] xl:flex">
         <div className="flex h-14 items-center gap-2 border-b border-[var(--border-subtle)] px-4">
           <Users className="h-4 w-4 text-[var(--text-muted)]" />
           <span className="text-xs font-bold tracking-wider text-[var(--text-muted)] uppercase">
@@ -1995,6 +1951,7 @@ export function PulseWorkspace() {
           ))}
         </ul>
       </aside>
+      ) : null}
         </>
       )}
 
@@ -2483,6 +2440,13 @@ export function PulseWorkspace() {
             );
           })()
         : null}
+      {/* Modal: Go Live — Escolher qualidade de transmissão (720p/1080p, 30/60 FPS, áudio) */}
+      <ScreenShareModal
+        open={goLiveModalOpen}
+        onClose={() => setGoLiveModalOpen(false)}
+        onStart={(opts) => void handleStartScreenShareWithOpts(opts)}
+      />
+
       {/* Modal: Configurações do Usuário (Perfil, Voz & Áudio, Aparência) */}
       <UserSettingsModal
         open={userSettingsOpen}

@@ -1,0 +1,323 @@
+"use client";
+
+import {
+  Room,
+  RoomEvent,
+  ScreenSharePresets,
+  Track,
+  type RemoteParticipant,
+  type RemoteTrack,
+  type RemoteTrackPublication,
+} from "livekit-client";
+import type { PulseAudioSettings } from "@/lib/audio-settings";
+import type { VoiceParticipantDto } from "@/lib/types";
+import {
+  PulseVoiceRoom,
+  type RemoteMediaState,
+  type ScreenShareOptions,
+} from "@/lib/webrtc-room";
+
+export interface VoiceSessionController {
+  readonly mode: "sfu" | "p2p";
+  join(): Promise<void>;
+  leave(): Promise<void>;
+  setMuted(muted: boolean): void;
+  setDeafened(deafened: boolean): void;
+  startScreenShare(opts: ScreenShareOptions): Promise<boolean>;
+  stopScreenShare(): Promise<void>;
+}
+
+export interface CreateVoiceSessionOpts {
+  channelId: string;
+  myUserId: string;
+  audioSettings?: PulseAudioSettings;
+  onRemotesChange: (remotes: RemoteMediaState[]) => void;
+  onParticipantsChange: (participants: VoiceParticipantDto[]) => void;
+  onLocalScreenChange: (stream: MediaStream | null) => void;
+  onMovedChannel?: (newChannelId: string) => void;
+  onForceDisconnect?: () => void;
+  onServerMutedChange?: (serverMuted: boolean) => void;
+  onLocalSpeakingChange?: (speaking: boolean) => void;
+  onRemoteSpeakingMap?: (speaking: Record<string, boolean>) => void;
+}
+
+class PulseLiveKitRoom implements VoiceSessionController {
+  readonly mode = "sfu" as const;
+  private url: string;
+  private token: string;
+  private opts: CreateVoiceSessionOpts;
+  private room: Room | null = null;
+  private remotes = new Map<string, RemoteMediaState>();
+  private heartbeatTimer: number | null = null;
+  private muted = false;
+  private deafened = false;
+  private screenSharing = false;
+  private hasJoined = false;
+  private closed = false;
+
+  constructor(url: string, token: string, opts: CreateVoiceSessionOpts) {
+    this.url = url;
+    this.token = token;
+    this.opts = opts;
+  }
+
+  async join(): Promise<void> {
+    const cfg = this.opts.audioSettings;
+    const room = new Room({
+      adaptiveStream: true,
+      dynacast: true,
+      audioCaptureDefaults: {
+        echoCancellation: cfg?.echoCancellation ?? true,
+        noiseSuppression: cfg?.noiseSuppression ?? true,
+        autoGainControl: cfg?.autoGainControl ?? true,
+        ...(cfg?.inputDeviceId ? { deviceId: cfg.inputDeviceId } : {}),
+      },
+      publishDefaults: {
+        dtx: true,
+        red: true,
+        audioPreset: { maxBitrate: 64_000 },
+        screenShareSimulcastLayers: [ScreenSharePresets.h720fps30],
+      },
+    });
+
+    this.room = room;
+
+    room.on(
+      RoomEvent.TrackSubscribed,
+      (
+        track: RemoteTrack,
+        pub: RemoteTrackPublication,
+        participant: RemoteParticipant
+      ) => {
+        const uid = participant.identity;
+        const cur = this.remotes.get(uid) ?? {
+          userId: uid,
+          audioStream: null,
+          screenStream: null,
+          screenAudioStream: null,
+          connectionState: "connected" as const,
+        };
+        if (pub.source === Track.Source.ScreenShare) {
+          cur.screenStream = new MediaStream([track.mediaStreamTrack]);
+        } else if (pub.source === Track.Source.ScreenShareAudio) {
+          cur.screenAudioStream = new MediaStream([track.mediaStreamTrack]);
+        } else if (track.kind === Track.Kind.Audio) {
+          cur.audioStream = new MediaStream([track.mediaStreamTrack]);
+        }
+        this.remotes.set(uid, { ...cur });
+        this.emitRemotes();
+      }
+    );
+
+    room.on(
+      RoomEvent.TrackUnsubscribed,
+      (
+        _track: RemoteTrack,
+        pub: RemoteTrackPublication,
+        participant: RemoteParticipant
+      ) => {
+        const uid = participant.identity;
+        const cur = this.remotes.get(uid);
+        if (!cur) return;
+        if (pub.source === Track.Source.ScreenShare) cur.screenStream = null;
+        else if (pub.source === Track.Source.ScreenShareAudio)
+          cur.screenAudioStream = null;
+        else if (pub.kind === Track.Kind.Audio) cur.audioStream = null;
+        this.remotes.set(uid, { ...cur });
+        this.emitRemotes();
+      }
+    );
+
+    room.on(RoomEvent.ParticipantDisconnected, (p: RemoteParticipant) => {
+      this.remotes.delete(p.identity);
+      this.emitRemotes();
+    });
+
+    room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
+      const map: Record<string, boolean> = {};
+      for (const sp of speakers) {
+        map[sp.identity] = true;
+      }
+      this.opts.onLocalSpeakingChange?.(Boolean(map[this.opts.myUserId]));
+      this.opts.onRemoteSpeakingMap?.(map);
+    });
+
+    await room.connect(this.url, this.token);
+
+    try {
+      await room.localParticipant.setMicrophoneEnabled(true);
+    } catch {
+      this.muted = true;
+    }
+
+    await this.sendHeartbeat();
+    this.heartbeatTimer = window.setInterval(() => {
+      void this.sendHeartbeat();
+    }, 4000);
+  }
+
+  setMuted(muted: boolean) {
+    this.muted = muted;
+    void this.room?.localParticipant
+      .setMicrophoneEnabled(!muted)
+      .catch(() => undefined);
+    void this.sendHeartbeat();
+  }
+
+  setDeafened(deafened: boolean) {
+    this.deafened = deafened;
+    if (deafened && !this.muted) {
+      this.setMuted(true);
+    } else {
+      void this.sendHeartbeat();
+    }
+  }
+
+  async startScreenShare(opts: ScreenShareOptions): Promise<boolean> {
+    if (!this.room) return false;
+    const width = opts.resolution === "1080p" ? 1920 : 1280;
+    const height = opts.resolution === "1080p" ? 1080 : 720;
+    const maxBitrate =
+      opts.resolution === "1080p"
+        ? opts.fps === 60
+          ? 6_500_000
+          : 4_200_000
+        : opts.fps === 60
+        ? 3_800_000
+        : 2_400_000;
+
+    try {
+      const pub = await this.room.localParticipant.setScreenShareEnabled(
+        true,
+        {
+          audio: opts.withAudio,
+          resolution: { width, height, frameRate: opts.fps },
+          contentHint: opts.fps === 60 ? "motion" : "detail",
+        },
+        {
+          videoEncoding: { maxBitrate, maxFramerate: opts.fps },
+        }
+      );
+      if (pub?.track?.mediaStreamTrack) {
+        const stream = new MediaStream([pub.track.mediaStreamTrack]);
+        this.screenSharing = true;
+        this.opts.onLocalScreenChange(stream);
+        pub.track.mediaStreamTrack.addEventListener("ended", () => {
+          void this.stopScreenShare();
+        });
+        await this.sendHeartbeat();
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  async stopScreenShare(): Promise<void> {
+    if (!this.room) return;
+    await this.room.localParticipant
+      .setScreenShareEnabled(false)
+      .catch(() => undefined);
+    this.screenSharing = false;
+    this.opts.onLocalScreenChange(null);
+    await this.sendHeartbeat();
+  }
+
+  async leave(): Promise<void> {
+    this.closed = true;
+    if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
+    await this.room?.disconnect().catch(() => undefined);
+    this.room = null;
+    this.remotes.clear();
+    this.opts.onRemotesChange([]);
+    this.opts.onLocalScreenChange(null);
+    await fetch("/api/voice", { method: "DELETE" }).catch(() => undefined);
+  }
+
+  private async sendHeartbeat() {
+    if (this.closed) return;
+    try {
+      const res = await fetch("/api/voice", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          channelId: this.opts.channelId,
+          muted: this.muted,
+          deafened: this.deafened,
+          screenSharing: this.screenSharing,
+          isHeartbeat: this.hasJoined,
+        }),
+      });
+      if (!res.ok) return;
+      this.hasJoined = true;
+      const data = (await res.json()) as {
+        participants?: VoiceParticipantDto[];
+        disconnected?: boolean;
+        movedToChannelId?: string;
+        serverMuted?: boolean;
+      };
+      if (data.disconnected) {
+        this.opts.onForceDisconnect?.();
+        return;
+      }
+      if (
+        data.movedToChannelId &&
+        data.movedToChannelId !== this.opts.channelId
+      ) {
+        this.opts.onMovedChannel?.(data.movedToChannelId);
+        return;
+      }
+      if (data.serverMuted !== undefined) {
+        if (data.serverMuted && !this.muted) {
+          this.setMuted(true);
+        }
+        this.opts.onServerMutedChange?.(Boolean(data.serverMuted));
+      }
+      if (data.participants) {
+        this.opts.onParticipantsChange(data.participants);
+      }
+    } catch {
+      // noop
+    }
+  }
+
+  private emitRemotes() {
+    this.opts.onRemotesChange(Array.from(this.remotes.values()));
+  }
+}
+
+export async function createPulseVoiceSession(
+  opts: CreateVoiceSessionOpts
+): Promise<VoiceSessionController> {
+  try {
+    const res = await fetch("/api/voice/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ channelId: opts.channelId }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        mode?: "sfu" | "p2p";
+        url?: string;
+        token?: string;
+      };
+      if (data.mode === "sfu" && data.url && data.token) {
+        return new PulseLiveKitRoom(data.url, data.token, opts);
+      }
+    }
+  } catch {
+    // fallback para P2P
+  }
+
+  const p2p = new PulseVoiceRoom(opts);
+  return {
+    mode: "p2p",
+    join: () => p2p.join(),
+    leave: () => p2p.leave(),
+    setMuted: (m) => p2p.setMuted(m),
+    setDeafened: (d) => p2p.setDeafened(d),
+    startScreenShare: (shareOpts) => p2p.startScreenShare(shareOpts),
+    stopScreenShare: () => p2p.stopScreenShare(),
+  };
+}
