@@ -97,22 +97,101 @@ function VideoTile({
   );
 }
 
+function SpeakingBars({ active }: { active: boolean }) {
+  if (!active) return null;
+  return (
+    <span
+      className="inline-flex h-3.5 items-end gap-[2px]"
+      aria-label="Falando"
+    >
+      <span className="h-2 w-[2.5px] animate-pulse rounded-full bg-[#22C55E]" />
+      <span className="h-3.5 w-[2.5px] animate-bounce rounded-full bg-[#4ade80]" />
+      <span className="h-2.5 w-[2.5px] animate-pulse rounded-full bg-[#22C55E]" />
+    </span>
+  );
+}
+
 function RemoteAudioPlayer({
   stream,
   deafened,
   volumePct = 100,
   localMuted = false,
   outputDeviceId = "",
+  onSpeakingChange,
 }: {
   stream: MediaStream;
   deafened: boolean;
   volumePct?: number;
   localMuted?: boolean;
   outputDeviceId?: string;
+  onSpeakingChange?: (speaking: boolean) => void;
 }) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const gainRef = useRef<GainNode | null>(null);
   const ctxRef = useRef<AudioContext | null>(null);
+  const onSpeakingRef = useRef(onSpeakingChange);
+  onSpeakingRef.current = onSpeakingChange;
+
+  // Detector de fala remoto (AnalyserNode passivo — não interfere no áudio)
+  useEffect(() => {
+    let closed = false;
+    let vadCtx: AudioContext | null = null;
+    let timer: number | null = null;
+    let speaking = false;
+    let lastSpoke = 0;
+
+    if (deafened || localMuted || volumePct <= 0) {
+      onSpeakingRef.current?.(false);
+      return;
+    }
+
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      vadCtx = new AudioCtx();
+      const src = vadCtx.createMediaStreamSource(stream);
+      const analyser = vadCtx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+
+      const buf = new Uint8Array(analyser.fftSize);
+      timer = window.setInterval(() => {
+        if (closed) return;
+        if (vadCtx?.state === "suspended") {
+          void vadCtx.resume().catch(() => undefined);
+        }
+        analyser.getByteTimeDomainData(buf);
+        let sumSq = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const norm = (buf[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / buf.length);
+        const now = Date.now();
+        if (rms > 0.014) {
+          lastSpoke = now;
+          if (!speaking) {
+            speaking = true;
+            onSpeakingRef.current?.(true);
+          }
+        } else if (speaking && now - lastSpoke > 260) {
+          speaking = false;
+          onSpeakingRef.current?.(false);
+        }
+      }, 90);
+    } catch {
+      // noop
+    }
+
+    return () => {
+      closed = true;
+      if (timer) window.clearInterval(timer);
+      if (vadCtx) void vadCtx.close().catch(() => undefined);
+      onSpeakingRef.current?.(false);
+    };
+  }, [stream, deafened, localMuted, volumePct]);
 
   // 1. Sempre anexa o stream ao <audio> nativo (obrigatório no Chrome para decodificar áudio WebRTC)
   useEffect(() => {
@@ -245,6 +324,9 @@ export function PulseWorkspace() {
   const [deafened, setDeafened] = useState(false);
   const [localScreen, setLocalScreen] = useState<MediaStream | null>(null);
   const [remotes, setRemotes] = useState<RemoteMediaState[]>([]);
+  const [speakingPeers, setSpeakingPeers] = useState<Record<string, boolean>>(
+    {}
+  );
 
   // Modais Servidor / Canal + Drawer Mobile
   const [serverModalOpen, setServerModalOpen] = useState(false);
@@ -429,6 +511,11 @@ export function PulseWorkspace() {
       onServerMutedChange: (isServerMuted) => {
         if (isServerMuted) setMuted(true);
       },
+      onLocalSpeakingChange: (speaking) => {
+        setSpeakingPeers((prev) =>
+          prev[user.id] === speaking ? prev : { ...prev, [user.id]: speaking }
+        );
+      },
     });
 
     roomRef.current = room;
@@ -447,6 +534,7 @@ export function PulseWorkspace() {
     setActiveVoiceChannelId(null);
     setLocalScreen(null);
     setRemotes([]);
+    setSpeakingPeers({});
     if (activeServerId) void loadServerState(activeServerId);
     toast("Você saiu da chamada de voz.", "info");
   }
@@ -848,7 +936,7 @@ export function PulseWorkspace() {
 
   return (
     <div className="flex h-[100dvh] w-full overflow-hidden bg-[var(--surface-canvas)] text-[var(--text-primary)]">
-      {/* Áudio remoto oculto dos peers na call (com volume individual 0–200%, volume geral e saída escolhida) */}
+      {/* Áudio remoto oculto dos peers na call (com volume individual 0–200%, volume geral, saída e detecção de fala) */}
       {remotes.map((r) =>
         r.audioStream ? (
           <RemoteAudioPlayer
@@ -861,6 +949,13 @@ export function PulseWorkspace() {
             )}
             localMuted={Boolean(peerLocalMuted[r.userId])}
             outputDeviceId={audioSettings.outputDeviceId}
+            onSpeakingChange={(speaking) =>
+              setSpeakingPeers((prev) =>
+                prev[r.userId] === speaking
+                  ? prev
+                  : { ...prev, [r.userId]: speaking }
+              )
+            }
           />
         ) : null
       )}
@@ -1173,41 +1268,53 @@ export function PulseWorkspace() {
 
                     {peers.length > 0 ? (
                       <ul className="space-y-1 pl-5">
-                        {peers.map((p) => (
-                          <li key={p.userId}>
-                            <button
-                              type="button"
-                              onClick={() => setSelectedPersonId(p.userId)}
-                              title="Clique para ajustar volume, mutar ou mover"
-                              className="flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-left text-[11px] text-[var(--text-secondary)] transition hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)] cursor-pointer"
-                            >
-                              <span className="flex items-center gap-1.5 truncate">
-                                <span
-                                  className="flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[9px] font-extrabold text-white"
-                                  style={{ backgroundColor: p.avatarColor }}
-                                >
-                                  {p.name.charAt(0).toUpperCase()}
-                                </span>
-                                <span className="truncate font-semibold">
-                                  {p.name}
-                                </span>
-                              </span>
-                              <span className="flex items-center gap-1">
-                                {peerLocalMuted[p.userId] ? (
-                                  <VolumeX className="h-3 w-3 text-[var(--status-warning-text)]" />
-                                ) : null}
-                                {p.screenSharing ? (
-                                  <span className="rounded bg-[#F83A3A] px-1 py-0.5 text-[9px] font-bold text-white">
-                                    AO VIVO
+                        {peers.map((p) => {
+                          const isSpeaking = Boolean(speakingPeers[p.userId]);
+                          return (
+                            <li key={p.userId}>
+                              <button
+                                type="button"
+                                onClick={() => setSelectedPersonId(p.userId)}
+                                title="Clique para ajustar volume, mutar ou mover"
+                                className={`flex w-full items-center justify-between gap-2 rounded-lg px-1.5 py-1 text-left text-[11px] transition cursor-pointer ${
+                                  isSpeaking
+                                    ? "bg-[#22C55E]/15 text-[#4ade80]"
+                                    : "text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
+                                }`}
+                              >
+                                <span className="flex items-center gap-1.5 truncate">
+                                  <span
+                                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[9px] font-extrabold text-white transition-all ${
+                                      isSpeaking
+                                        ? "ring-2 ring-[#22C55E] shadow-[0_0_10px_rgba(34,197,94,0.8)]"
+                                        : ""
+                                    }`}
+                                    style={{ backgroundColor: p.avatarColor }}
+                                  >
+                                    {p.name.charAt(0).toUpperCase()}
                                   </span>
-                                ) : null}
-                                {p.muted ? (
-                                  <MicOff className="h-3 w-3 text-[var(--status-danger-text)]" />
-                                ) : null}
-                              </span>
-                            </button>
-                          </li>
-                        ))}
+                                  <span className="truncate font-semibold">
+                                    {p.name}
+                                  </span>
+                                </span>
+                                <span className="flex items-center gap-1.5">
+                                  <SpeakingBars active={isSpeaking} />
+                                  {peerLocalMuted[p.userId] ? (
+                                    <VolumeX className="h-3 w-3 text-[var(--status-warning-text)]" />
+                                  ) : null}
+                                  {p.screenSharing ? (
+                                    <span className="rounded bg-[#F83A3A] px-1 py-0.5 text-[9px] font-bold text-white">
+                                      AO VIVO
+                                    </span>
+                                  ) : null}
+                                  {p.muted ? (
+                                    <MicOff className="h-3 w-3 text-[var(--status-danger-text)]" />
+                                  ) : null}
+                                </span>
+                              </button>
+                            </li>
+                          );
+                        })}
                       </ul>
                     ) : null}
                   </li>
@@ -1220,11 +1327,37 @@ export function PulseWorkspace() {
         {/* Barra de Call Ativa */}
         {activeVoiceChannel ? (
           <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-card)] p-3">
-            <div className="mb-2 flex items-center justify-between">
+            <div className="mb-2 flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <p className="text-[11px] font-extrabold text-[var(--status-success-text)]">
-                  Voz conectada
-                </p>
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`h-2 w-2 rounded-full ${
+                      speakingPeers[user.id]
+                        ? "bg-[#22C55E] shadow-[0_0_8px_#22C55E]"
+                        : "bg-[#22C55E]/70"
+                    }`}
+                  />
+                  <p className="truncate text-[11px] font-extrabold text-[var(--status-success-text)]">
+                    {speakingPeers[user.id]
+                      ? "Você está falando"
+                      : (() => {
+                          const talkingOther = activeVoicePeers.find(
+                            (p) => p.userId !== user.id && speakingPeers[p.userId]
+                          );
+                          return talkingOther
+                            ? `Ouvindo ${talkingOther.name.split(" ")[0]}`
+                            : "Voz conectada";
+                        })()}
+                  </p>
+                  <SpeakingBars
+                    active={
+                      Boolean(speakingPeers[user.id]) ||
+                      activeVoicePeers.some(
+                        (p) => p.userId !== user.id && speakingPeers[p.userId]
+                      )
+                    }
+                  />
+                </div>
                 <p className="truncate text-xs font-bold text-[var(--text-primary)]">
                   {activeVoiceChannel.name}
                 </p>
@@ -1437,39 +1570,77 @@ export function PulseWorkspace() {
               </div>
             ) : null}
 
-            {/* Chips dos Participantes (clicáveis para volume, mutar e mover) */}
-            <div className="flex flex-wrap gap-2">
-              {activeVoicePeers.map((p) => (
-                <button
-                  key={p.userId}
-                  type="button"
-                  onClick={() => setSelectedPersonId(p.userId)}
-                  title="Clique para ajustar som, mutar ou mover"
-                  className="flex items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] py-1 pr-3 pl-1.5 text-xs font-bold transition hover:border-[#0066FF] cursor-pointer"
-                >
-                  <span
-                    className="flex h-6 w-6 items-center justify-center rounded-full text-[10px] font-extrabold text-white"
-                    style={{ backgroundColor: p.avatarColor }}
+            {/* Cards de Participantes com indicador visual forte de fala e escuta */}
+            <div className="flex flex-wrap gap-2.5">
+              {activeVoicePeers.map((p) => {
+                const isSpeaking = Boolean(speakingPeers[p.userId]);
+                const isMe = p.userId === user.id;
+                return (
+                  <button
+                    key={p.userId}
+                    type="button"
+                    onClick={() => setSelectedPersonId(p.userId)}
+                    title="Clique para ajustar som, mutar ou mover"
+                    className={`flex items-center gap-2.5 rounded-2xl border py-2 pr-3.5 pl-2.5 text-left text-xs font-bold transition-all cursor-pointer ${
+                      isSpeaking
+                        ? "border-[#22C55E] bg-[#22C55E]/15 text-white shadow-[0_0_20px_-4px_rgba(34,197,94,0.65)]"
+                        : "border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-[#0066FF]"
+                    }`}
                   >
-                    {p.name.charAt(0).toUpperCase()}
-                  </span>
-                  <span>{p.name}</span>
-                  {peerVolumes[p.userId] !== undefined &&
-                  peerVolumes[p.userId] !== 100 ? (
-                    <span className="font-mono-data text-[10px] text-[var(--accent-text)]">
-                      {peerVolumes[p.userId]}%
+                    <span
+                      className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-extrabold text-white transition-all ${
+                        isSpeaking
+                          ? "ring-2 ring-[#22C55E] ring-offset-2 ring-offset-[var(--surface-card)] shadow-[0_0_14px_rgba(34,197,94,0.85)]"
+                          : ""
+                      }`}
+                      style={{ backgroundColor: p.avatarColor }}
+                    >
+                      {p.name.charAt(0).toUpperCase()}
                     </span>
-                  ) : null}
-                  {peerLocalMuted[p.userId] ? (
-                    <VolumeX className="h-3 w-3 text-[var(--status-warning-text)]" />
-                  ) : null}
-                  {p.muted ? (
-                    <MicOff className="h-3 w-3 text-[var(--status-danger-text)]" />
-                  ) : (
-                    <span className="h-2 w-2 rounded-full bg-[#22C55E]" />
-                  )}
-                </button>
-              ))}
+
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate">{p.name}</span>
+                        {peerVolumes[p.userId] !== undefined &&
+                        peerVolumes[p.userId] !== 100 ? (
+                          <span className="font-mono-data text-[10px] text-[var(--accent-text)]">
+                            {peerVolumes[p.userId]}%
+                          </span>
+                        ) : null}
+                      </div>
+                      <p
+                        className={`text-[10px] font-bold ${
+                          isSpeaking
+                            ? "text-[#4ade80]"
+                            : p.muted
+                            ? "text-[var(--status-danger-text)]"
+                            : "text-[var(--text-muted)]"
+                        }`}
+                      >
+                        {isSpeaking
+                          ? isMe
+                            ? "Falando..."
+                            : "Ouvindo agora"
+                          : p.muted
+                          ? "Mutado"
+                          : isMe
+                          ? "Microfone pronto"
+                          : "Na sala"}
+                      </p>
+                    </div>
+
+                    <div className="ml-1 flex items-center gap-1">
+                      <SpeakingBars active={isSpeaking} />
+                      {peerLocalMuted[p.userId] ? (
+                        <VolumeX className="h-3.5 w-3.5 text-[var(--status-warning-text)]" />
+                      ) : null}
+                      {p.muted ? (
+                        <MicOff className="h-3.5 w-3.5 text-[var(--status-danger-text)]" />
+                      ) : null}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </section>
         ) : null}

@@ -42,8 +42,13 @@ export class PulseVoiceRoom {
   private onMovedChannel?: (newChannelId: string) => void;
   private onForceDisconnect?: () => void;
   private onServerMutedChange?: (serverMuted: boolean) => void;
+  private onLocalSpeakingChange?: (speaking: boolean) => void;
   private audioSettings?: PulseAudioSettings;
   private hasJoined = false;
+  private vadCtx: AudioContext | null = null;
+  private vadTimer: number | null = null;
+  private lastSpokeAt = 0;
+  private isSpeaking = false;
 
   constructor(opts: {
     channelId: string;
@@ -55,6 +60,7 @@ export class PulseVoiceRoom {
     onMovedChannel?: (newChannelId: string) => void;
     onForceDisconnect?: () => void;
     onServerMutedChange?: (serverMuted: boolean) => void;
+    onLocalSpeakingChange?: (speaking: boolean) => void;
   }) {
     this.channelId = opts.channelId;
     this.myUserId = opts.myUserId;
@@ -65,6 +71,7 @@ export class PulseVoiceRoom {
     this.onMovedChannel = opts.onMovedChannel;
     this.onForceDisconnect = opts.onForceDisconnect;
     this.onServerMutedChange = opts.onServerMutedChange;
+    this.onLocalSpeakingChange = opts.onLocalSpeakingChange;
   }
 
   async join(): Promise<void> {
@@ -80,6 +87,7 @@ export class PulseVoiceRoom {
         audio: audioConstraints,
         video: false,
       });
+      this.startLocalVad();
     } catch {
       // Permite entrar na call apenas ouvindo se não houver microfone
       this.localAudio = null;
@@ -104,7 +112,60 @@ export class PulseVoiceRoom {
         t.enabled = !muted;
       }
     }
+    if (muted && this.isSpeaking) {
+      this.isSpeaking = false;
+      this.onLocalSpeakingChange?.(false);
+    }
     void this.sendHeartbeat();
+  }
+
+  private startLocalVad() {
+    if (!this.localAudio || !this.onLocalSpeakingChange) return;
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext })
+          .webkitAudioContext;
+      const ctx = new AudioCtx();
+      const src = ctx.createMediaStreamSource(this.localAudio);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 256;
+      src.connect(analyser);
+      this.vadCtx = ctx;
+
+      const buf = new Uint8Array(analyser.fftSize);
+      this.vadTimer = window.setInterval(() => {
+        if (this.closed) return;
+        if (this.muted || this.deafened) {
+          if (this.isSpeaking) {
+            this.isSpeaking = false;
+            this.onLocalSpeakingChange?.(false);
+          }
+          return;
+        }
+        if (ctx.state === "suspended") void ctx.resume().catch(() => undefined);
+        analyser.getByteTimeDomainData(buf);
+        let sumSq = 0;
+        for (let i = 0; i < buf.length; i++) {
+          const norm = (buf[i] - 128) / 128;
+          sumSq += norm * norm;
+        }
+        const rms = Math.sqrt(sumSq / buf.length);
+        const now = Date.now();
+        if (rms > 0.018) {
+          this.lastSpokeAt = now;
+          if (!this.isSpeaking) {
+            this.isSpeaking = true;
+            this.onLocalSpeakingChange?.(true);
+          }
+        } else if (this.isSpeaking && now - this.lastSpokeAt > 260) {
+          this.isSpeaking = false;
+          this.onLocalSpeakingChange?.(false);
+        }
+      }, 90);
+    } catch {
+      // noop
+    }
   }
 
   setDeafened(deafened: boolean) {
@@ -169,6 +230,15 @@ export class PulseVoiceRoom {
     this.closed = true;
     if (this.signalTimer) window.clearInterval(this.signalTimer);
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
+    if (this.vadTimer) window.clearInterval(this.vadTimer);
+    if (this.vadCtx) {
+      void this.vadCtx.close().catch(() => undefined);
+      this.vadCtx = null;
+    }
+    if (this.isSpeaking) {
+      this.isSpeaking = false;
+      this.onLocalSpeakingChange?.(false);
+    }
 
     if (this.localScreen) {
       for (const t of this.localScreen.getTracks()) t.stop();
