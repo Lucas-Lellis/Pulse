@@ -202,7 +202,56 @@ export async function PATCH(
   const body = (await req.json()) as {
     name?: string;
     regenerateInvite?: boolean;
+    channelId?: string;
+    channelName?: string;
   };
+
+  // Renomear canal específico
+  if (body.channelId && body.channelName !== undefined) {
+    const chId = String(body.channelId).trim();
+    const [existingCh] = await sql`
+      SELECT id, type FROM pulse_channels
+      WHERE id = ${chId}::uuid AND server_id = ${serverId}::uuid
+      LIMIT 1
+    `;
+    if (!existingCh) {
+      return NextResponse.json({ detail: "Canal não encontrado." }, { status: 404 });
+    }
+    const rawName = String(body.channelName).trim();
+    const cleanName =
+      existingCh.type === "text"
+        ? rawName
+            .toLowerCase()
+            .replace(/\s+/g, "-")
+            .replace(/[^a-z0-9-_à-ú]/gi, "")
+            .slice(0, 32)
+        : rawName.slice(0, 32);
+    if (cleanName.length < 2) {
+      return NextResponse.json(
+        { detail: "O nome do canal precisa ter pelo menos 2 caracteres." },
+        { status: 400 }
+      );
+    }
+    const [updatedCh] = await sql`
+      UPDATE pulse_channels
+      SET name = ${cleanName}
+      WHERE id = ${chId}::uuid AND server_id = ${serverId}::uuid
+      RETURNING id, server_id, name, type, position
+    `;
+    return NextResponse.json(
+      {
+        channel: {
+          id: updatedCh.id as string,
+          serverId: updatedCh.server_id as string,
+          name: updatedCh.name as string,
+          type: updatedCh.type as "text" | "voice",
+          position: Number(updatedCh.position ?? 0),
+        },
+      },
+      { status: 200 }
+    );
+  }
+
   const nextName =
     body.name !== undefined
       ? String(body.name).trim().slice(0, 40)
@@ -323,4 +372,41 @@ export async function DELETE(
   // 4. Deletar squad inteiro
   await sql`DELETE FROM pulse_servers WHERE id = ${serverId}::uuid`;
   return NextResponse.json({ ok: true, deletedServerId: serverId }, { status: 200 });
+}
+
+export async function PUT(
+  req: Request,
+  context: { params: Promise<{ serverId: string }> }
+) {
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json({ detail: "Não autenticado." }, { status: 401 });
+  }
+
+  const { serverId } = await context.params;
+  const sql = getSql();
+  const [srv] = await sql`
+    SELECT owner_id FROM pulse_servers WHERE id = ${serverId}::uuid LIMIT 1
+  `;
+  if (!srv || (srv.owner_id as string) !== user.id) {
+    return NextResponse.json(
+      { detail: "Apenas o dono do squad pode reordenar canais." },
+      { status: 403 }
+    );
+  }
+
+  const body = (await req.json()) as { orderedChannelIds?: string[] };
+  const ids = Array.isArray(body.orderedChannelIds)
+    ? body.orderedChannelIds.filter((id) => typeof id === "string" && id.trim())
+    : [];
+
+  for (let i = 0; i < ids.length; i++) {
+    await sql`
+      UPDATE pulse_channels
+      SET position = ${i}
+      WHERE id = ${ids[i]}::uuid AND server_id = ${serverId}::uuid
+    `;
+  }
+
+  return NextResponse.json({ ok: true }, { status: 200 });
 }

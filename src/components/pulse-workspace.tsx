@@ -6,6 +6,7 @@ import {
   Check,
   Copy,
   Gamepad2,
+  GripVertical,
   Hash,
   HeadphoneOff,
   Headphones,
@@ -312,9 +313,32 @@ export function PulseWorkspace() {
   );
   const [goLiveModalOpen, setGoLiveModalOpen] = useState(false);
 
-  // Layout Ajustável & Busca no Chat
+  // Layout Ajustável, Busca no Chat, Drag-and-Drop de Canais & Edição de Canal
   const [showMembers, setShowMembers] = useState(true);
   const [chatSearch, setChatSearch] = useState("");
+  const [draggingChannel, setDraggingChannel] = useState<{
+    id: string;
+    type: "text" | "voice";
+  } | null>(null);
+  const [dragOverChannelId, setDragOverChannelId] = useState<string | null>(
+    null
+  );
+  const [editingChannel, setEditingChannel] = useState<ChannelDto | null>(null);
+  const [editChannelName, setEditChannelName] = useState("");
+
+  // Cache em memória para troca instantânea (0ms) de servidores e canais + prefetch no hover
+  const serverCacheRef = useRef<
+    Map<
+      string,
+      {
+        channels: ChannelDto[];
+        members: MemberDto[];
+        voiceParticipants: VoiceParticipantDto[];
+      }
+    >
+  >(new Map());
+  const messagesCacheRef = useRef<Map<string, MessageDto[]>>(new Map());
+  const joiningVoiceRef = useRef(false);
 
   // Modais Servidor / Canal + Drawer Mobile
   const [serverModalOpen, setServerModalOpen] = useState(false);
@@ -407,25 +431,68 @@ export function PulseWorkspace() {
     void loadServers();
   }, [loadServers]);
 
-  // 2. Carrega canais, membros e participantes de voz do servidor ativo (polling 4s)
-  const loadServerState = useCallback(async (serverId: string) => {
+  // 2. Carrega canais, membros e participantes de voz do servidor ativo (com cache 0ms + polling 4s)
+  const fetchServerData = useCallback(async (serverId: string) => {
     const res = await fetch(`/api/servers/${serverId}`, { cache: "no-store" });
-    if (!res.ok) return;
+    if (!res.ok) return null;
     const data = (await res.json()) as {
       channels?: ChannelDto[];
       members?: MemberDto[];
       voiceParticipants?: VoiceParticipantDto[];
     };
-    const chList = data.channels ?? [];
-    setChannels(chList);
-    setMembers(data.members ?? []);
-    setVoiceParticipants(data.voiceParticipants ?? []);
-    const firstText = chList.find((c) => c.type === "text");
-    setActiveTextChannelId((prev) =>
-      prev && chList.some((c) => c.id === prev && c.type === "text")
-        ? prev
-        : firstText?.id ?? null
-    );
+    const seenVoice = new Set<string>();
+    const dedupVoice = (data.voiceParticipants ?? []).filter((vp) => {
+      if (seenVoice.has(vp.userId)) return false;
+      seenVoice.add(vp.userId);
+      return true;
+    });
+    const entry = {
+      channels: data.channels ?? [],
+      members: data.members ?? [],
+      voiceParticipants: dedupVoice,
+    };
+    serverCacheRef.current.set(serverId, entry);
+    return entry;
+  }, []);
+
+  const loadServerState = useCallback(
+    async (serverId: string) => {
+      const entry = await fetchServerData(serverId);
+      if (!entry) return;
+      setChannels(entry.channels);
+      setMembers(entry.members);
+      setVoiceParticipants(entry.voiceParticipants);
+      const firstText = entry.channels.find((c) => c.type === "text");
+      setActiveTextChannelId((prev) =>
+        prev && entry.channels.some((c) => c.id === prev && c.type === "text")
+          ? prev
+          : firstText?.id ?? null
+      );
+    },
+    [fetchServerData]
+  );
+
+  // Troca instantânea (0ms) de servidor usando cache em memória
+  const handleSelectServer = useCallback((serverId: string) => {
+    setActiveServerId(serverId);
+    setViewMode("server");
+    setMobileMenuOpen(false);
+    setChatSearch("");
+    setReplyingTo(null);
+
+    const cached = serverCacheRef.current.get(serverId);
+    if (cached) {
+      setChannels(cached.channels);
+      setMembers(cached.members);
+      setVoiceParticipants(cached.voiceParticipants);
+      const firstText = cached.channels.find((c) => c.type === "text");
+      const nextTextId = firstText?.id ?? null;
+      setActiveTextChannelId(nextTextId);
+      if (nextTextId) {
+        const cachedMsgs = messagesCacheRef.current.get(nextTextId);
+        if (cachedMsgs) setMessages(cachedMsgs);
+      }
+    }
   }, []);
 
   useEffect(() => {
@@ -437,18 +504,38 @@ export function PulseWorkspace() {
     return () => window.clearInterval(id);
   }, [activeServerId, loadServerState]);
 
-  // 3. Carrega mensagens do canal de texto ativo (polling 2s)
-  const loadMessages = useCallback(async (channelId: string) => {
+  // 3. Carrega mensagens do canal de texto ativo (com cache 0ms + polling 2s)
+  const fetchChannelMessages = useCallback(async (channelId: string) => {
     const res = await fetch(`/api/channels/${channelId}/messages`, {
       cache: "no-store",
     });
-    if (!res.ok) return;
+    if (!res.ok) return null;
     const data = (await res.json()) as { messages?: MessageDto[] };
-    setMessages(data.messages ?? []);
+    const list = data.messages ?? [];
+    messagesCacheRef.current.set(channelId, list);
+    return list;
+  }, []);
+
+  const loadMessages = useCallback(
+    async (channelId: string) => {
+      const list = await fetchChannelMessages(channelId);
+      if (list) setMessages(list);
+    },
+    [fetchChannelMessages]
+  );
+
+  const handleSelectTextChannel = useCallback((channelId: string) => {
+    setActiveTextChannelId(channelId);
+    setMobileMenuOpen(false);
+    setReplyingTo(null);
+    const cached = messagesCacheRef.current.get(channelId);
+    if (cached) setMessages(cached);
   }, []);
 
   useEffect(() => {
     if (!activeTextChannelId) return;
+    const cached = messagesCacheRef.current.get(activeTextChannelId);
+    if (cached) setMessages(cached);
     void loadMessages(activeTextChannelId);
     const id = window.setInterval(() => {
       void loadMessages(activeTextChannelId);
@@ -467,71 +554,99 @@ export function PulseWorkspace() {
     };
   }, []);
 
-  // Ações de Voz & Tela
+  // Ações de Voz & Tela (com troca otimista 0ms e zero duplicação de perfil)
   async function handleJoinVoice(channelId: string) {
-    if (!user) return;
+    if (!user || joiningVoiceRef.current) return;
     if (activeVoiceChannelId === channelId) return;
-    if (roomRef.current) {
-      await roomRef.current.leave();
-      roomRef.current = null;
-    }
+    joiningVoiceRef.current = true;
 
-    const room = await createPulseVoiceSession({
-      channelId,
-      myUserId: user.id,
-      audioSettings,
-      onRemotesChange: setRemotes,
-      onParticipantsChange: (list) => {
-        setVoiceParticipants((prev) => {
-          const others = prev.filter((p) => p.channelId !== channelId);
-          return [...others, ...list];
-        });
-      },
-      onLocalScreenChange: setLocalScreen,
-      onMovedChannel: (newChannelId) => {
-        toast("Você foi movido para outra sala de voz.", "info");
-        void handleJoinVoice(newChannelId);
-      },
-      onForceDisconnect: () => {
-        toast("Você foi desconectado da sala de voz.", "info");
-        void handleLeaveVoice();
-      },
-      onServerMutedChange: (isServerMuted) => {
-        if (isServerMuted) setMuted(true);
-      },
-      onLocalSpeakingChange: (speaking) => {
-        setSpeakingPeers((prev) =>
-          prev[user.id] === speaking ? prev : { ...prev, [user.id]: speaking }
-        );
-      },
-      onRemoteSpeakingMap: (map) => {
-        setSpeakingPeers((prev) => ({ ...prev, ...map }));
-      },
-    });
-
-    roomRef.current = room;
-    setVoiceEngineMode(room.mode);
+    // Atualização otimista imediata: move o usuário para a nova sala sem duplicar
     setActiveVoiceChannelId(channelId);
     setMuted(false);
     setDeafened(false);
-    await room.join();
-    toast(
-      room.mode === "sfu"
-        ? "Conectado via SFU Pro (alta escala)!"
-        : "Conectado ao canal de voz!",
-      "success"
-    );
+    setVoiceParticipants((prev) => [
+      ...prev.filter((p) => p.userId !== user.id),
+      {
+        channelId,
+        userId: user.id,
+        name: user.name,
+        avatarColor: user.avatarColor,
+        muted: false,
+        deafened: false,
+        screenSharing: false,
+        currentGame: user.currentGame,
+      },
+    ]);
+
+    try {
+      if (roomRef.current) {
+        await roomRef.current.leave();
+        roomRef.current = null;
+      }
+
+      const room = await createPulseVoiceSession({
+        channelId,
+        myUserId: user.id,
+        audioSettings,
+        onRemotesChange: setRemotes,
+        onParticipantsChange: (list) => {
+          setVoiceParticipants((prev) => {
+            const incomingIds = new Set(list.map((p) => p.userId));
+            // Remove quem já veio na nova sala (inclusive o próprio usuário de salas antigas) para NUNCA duplicar
+            const others = prev.filter(
+              (p) => p.channelId !== channelId && !incomingIds.has(p.userId)
+            );
+            return [...others, ...list];
+          });
+        },
+        onLocalScreenChange: setLocalScreen,
+        onMovedChannel: (newChannelId) => {
+          toast("Você foi movido para outra sala de voz.", "info");
+          void handleJoinVoice(newChannelId);
+        },
+        onForceDisconnect: () => {
+          toast("Você foi desconectado da sala de voz.", "info");
+          void handleLeaveVoice();
+        },
+        onServerMutedChange: (isServerMuted) => {
+          if (isServerMuted) setMuted(true);
+        },
+        onLocalSpeakingChange: (speaking) => {
+          setSpeakingPeers((prev) =>
+            prev[user.id] === speaking ? prev : { ...prev, [user.id]: speaking }
+          );
+        },
+        onRemoteSpeakingMap: (map) => {
+          setSpeakingPeers((prev) => ({ ...prev, ...map }));
+        },
+      });
+
+      roomRef.current = room;
+      setVoiceEngineMode(room.mode);
+      await room.join();
+      toast(
+        room.mode === "sfu"
+          ? "Conectado via SFU Pro (alta escala)!"
+          : "Conectado ao canal de voz!",
+        "success"
+      );
+    } finally {
+      joiningVoiceRef.current = false;
+    }
   }
 
   async function handleLeaveVoice() {
-    if (roomRef.current) {
-      await roomRef.current.leave();
-      roomRef.current = null;
-    }
     setActiveVoiceChannelId(null);
     setLocalScreen(null);
     setRemotes([]);
     setSpeakingPeers({});
+    if (user) {
+      setVoiceParticipants((prev) => prev.filter((p) => p.userId !== user.id));
+    }
+    if (roomRef.current) {
+      await roomRef.current.leave();
+      roomRef.current = null;
+    }
     if (activeServerId) void loadServerState(activeServerId);
     toast("Você saiu da chamada de voz.", "info");
   }
@@ -575,11 +690,45 @@ export function PulseWorkspace() {
     }
   }
 
-  // Enviar mensagem (com suporte a resposta/quote)
+  // Enviar mensagem (otimista 0ms + suporte a resposta/quote)
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
-    if (!activeTextChannelId || !draft.trim() || sending) return;
+    if (!user || !activeTextChannelId || !draft.trim() || sending) return;
+    const text = draft.trim();
+    const replyTarget = replyingTo;
+    const tempId = `temp-${Date.now()}`;
+    const optimistic: MessageDto = {
+      id: tempId,
+      channelId: activeTextChannelId,
+      userId: user.id,
+      authorName: user.name,
+      authorColor: user.avatarColor,
+      authorGame: user.currentGame,
+      content: text,
+      gameLaunchTitle: null,
+      gameLaunchUri: null,
+      replyToId: replyTarget?.id ?? null,
+      replyTo: replyTarget
+        ? {
+            id: replyTarget.id,
+            authorName: replyTarget.authorName,
+            content: replyTarget.content.slice(0, 120),
+          }
+        : null,
+      editedAt: null,
+      reactions: [],
+      createdAt: new Date().toISOString(),
+    };
+
+    setMessages((prev) => {
+      const next = [...prev, optimistic];
+      messagesCacheRef.current.set(activeTextChannelId, next);
+      return next;
+    });
+    setDraft("");
+    setReplyingTo(null);
     setSending(true);
+
     try {
       const res = await fetch(
         `/api/channels/${activeTextChannelId}/messages`,
@@ -587,16 +736,21 @@ export function PulseWorkspace() {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            content: draft.trim(),
-            replyToId: replyingTo?.id ?? null,
+            content: text,
+            replyToId: replyTarget?.id ?? null,
           }),
         }
       );
       if (res.ok) {
         const data = (await res.json()) as { message: MessageDto };
-        setMessages((prev) => [...prev, data.message]);
-        setDraft("");
-        setReplyingTo(null);
+        setMessages((prev) => {
+          const next = prev.map((m) => (m.id === tempId ? data.message : m));
+          messagesCacheRef.current.set(activeTextChannelId, next);
+          return next;
+        });
+      } else {
+        setMessages((prev) => prev.filter((m) => m.id !== tempId));
+        setDraft(text);
       }
     } finally {
       setSending(false);
@@ -604,6 +758,36 @@ export function PulseWorkspace() {
   }
 
   async function handleToggleReaction(messageId: string, emoji: string) {
+    // Atualização otimista imediata (0ms)
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== messageId) return m;
+        const existing = m.reactions.find((r) => r.emoji === emoji);
+        let nextReactions: MessageReactionDto[];
+        if (existing) {
+          nextReactions = existing.reactedByMe
+            ? m.reactions
+                .map((r) =>
+                  r.emoji === emoji
+                    ? { ...r, count: r.count - 1, reactedByMe: false }
+                    : r
+                )
+                .filter((r) => r.count > 0)
+            : m.reactions.map((r) =>
+                r.emoji === emoji
+                  ? { ...r, count: r.count + 1, reactedByMe: true }
+                  : r
+              );
+        } else {
+          nextReactions = [
+            ...m.reactions,
+            { emoji, count: 1, reactedByMe: true },
+          ];
+        }
+        return { ...m, reactions: nextReactions };
+      })
+    );
+
     const res = await fetch(`/api/messages/${messageId}/reactions`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -618,6 +802,84 @@ export function PulseWorkspace() {
         )
       );
     }
+  }
+
+  async function handleDropChannel(
+    targetChannelId: string,
+    type: "text" | "voice"
+  ) {
+    if (
+      !activeServer ||
+      activeServer.role !== "owner" ||
+      !draggingChannel ||
+      draggingChannel.type !== type ||
+      draggingChannel.id === targetChannelId
+    ) {
+      setDraggingChannel(null);
+      setDragOverChannelId(null);
+      return;
+    }
+
+    const group = channels.filter((c) => c.type === type);
+    const others = channels.filter((c) => c.type !== type);
+    const fromIdx = group.findIndex((c) => c.id === draggingChannel.id);
+    const toIdx = group.findIndex((c) => c.id === targetChannelId);
+    if (fromIdx === -1 || toIdx === -1) return;
+
+    const reordered = [...group];
+    const [moved] = reordered.splice(fromIdx, 1);
+    reordered.splice(toIdx, 0, moved);
+    const updatedGroup = reordered.map((c, idx) => ({ ...c, position: idx }));
+    const nextAll =
+      type === "text"
+        ? [...updatedGroup, ...others]
+        : [...others, ...updatedGroup];
+
+    // Reordenação otimista imediata (0ms)
+    setChannels(nextAll);
+    const cached = serverCacheRef.current.get(activeServer.id);
+    if (cached) {
+      serverCacheRef.current.set(activeServer.id, {
+        ...cached,
+        channels: nextAll,
+      });
+    }
+    setDraggingChannel(null);
+    setDragOverChannelId(null);
+
+    await fetch(`/api/servers/${activeServer.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        orderedChannelIds: updatedGroup.map((c) => c.id),
+      }),
+    }).catch(() => undefined);
+  }
+
+  async function handleRenameChannel(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeServer || !editingChannel || !editChannelName.trim()) return;
+    const res = await fetch(`/api/servers/${activeServer.id}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        channelId: editingChannel.id,
+        channelName: editChannelName.trim(),
+      }),
+    });
+    const data = (await res.json()) as {
+      channel?: ChannelDto;
+      detail?: string;
+    };
+    if (!res.ok || !data.channel) {
+      toast(data.detail || "Não foi possível renomear o canal.", "error");
+      return;
+    }
+    setChannels((prev) =>
+      prev.map((c) => (c.id === data.channel!.id ? data.channel! : c))
+    );
+    setEditingChannel(null);
+    toast(`Canal renomeado para "${data.channel.name}"!`, "success");
   }
 
   async function handleSaveEditMessage(messageId: string) {
@@ -1018,11 +1280,12 @@ export function PulseWorkspace() {
                 key={srv.id}
                 type="button"
                 title={srv.name}
-                onClick={() => {
-                  setActiveServerId(srv.id);
-                  setViewMode("server");
-                  setMobileMenuOpen(false);
+                onMouseEnter={() => {
+                  if (!serverCacheRef.current.has(srv.id)) {
+                    void fetchServerData(srv.id);
+                  }
                 }}
+                onClick={() => handleSelectServer(srv.id)}
                 className={`relative flex h-11 w-11 items-center justify-center rounded-2xl font-display text-sm font-extrabold text-white transition-all cursor-pointer ${
                   active
                     ? "ring-2 ring-[#0066FF] ring-offset-2 ring-offset-[var(--surface-rail)]"
@@ -1201,15 +1464,52 @@ export function PulseWorkspace() {
             <ul className="space-y-0.5">
               {textChannels.map((ch) => {
                 const active = ch.id === activeTextChannelId;
+                const isDragOver =
+                  dragOverChannelId === ch.id &&
+                  draggingChannel?.type === "text";
                 return (
-                  <li key={ch.id} className="group flex items-center gap-1">
+                  <li
+                    key={ch.id}
+                    draggable={activeServer.role === "owner"}
+                    onDragStart={() =>
+                      setDraggingChannel({ id: ch.id, type: "text" })
+                    }
+                    onDragOver={(e) => {
+                      if (draggingChannel?.type === "text") {
+                        e.preventDefault();
+                        setDragOverChannelId(ch.id);
+                      }
+                    }}
+                    onDragLeave={() => setDragOverChannelId(null)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      void handleDropChannel(ch.id, "text");
+                    }}
+                    onDragEnd={() => {
+                      setDraggingChannel(null);
+                      setDragOverChannelId(null);
+                    }}
+                    className={`group flex items-center gap-0.5 rounded-xl transition ${
+                      isDragOver ? "ring-2 ring-[#0066FF]" : ""
+                    }`}
+                  >
+                    {activeServer.role === "owner" && textChannels.length > 1 ? (
+                      <span
+                        title="Arraste para reordenar"
+                        className="flex h-7 w-4 shrink-0 cursor-grab items-center justify-center text-[var(--text-muted)] opacity-0 transition group-hover:opacity-70 active:cursor-grabbing"
+                      >
+                        <GripVertical className="h-3 w-3" />
+                      </span>
+                    ) : null}
                     <button
                       type="button"
-                      onClick={() => {
-                        setActiveTextChannelId(ch.id);
-                        setMobileMenuOpen(false);
+                      onMouseEnter={() => {
+                        if (!messagesCacheRef.current.has(ch.id)) {
+                          void fetchChannelMessages(ch.id);
+                        }
                       }}
-                      className={`flex h-9 flex-1 items-center gap-2 rounded-xl px-2.5 text-xs font-bold transition cursor-pointer ${
+                      onClick={() => handleSelectTextChannel(ch.id)}
+                      className={`flex h-9 flex-1 items-center gap-2 rounded-xl px-2 text-xs font-bold transition cursor-pointer ${
                         active
                           ? "bg-[#0066FF] text-white"
                           : "text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
@@ -1218,15 +1518,18 @@ export function PulseWorkspace() {
                       <Hash className="h-3.5 w-3.5 shrink-0 opacity-75" />
                       <span className="truncate">{ch.name}</span>
                     </button>
-                    {activeServer.role === "owner" && textChannels.length > 1 ? (
+                    {activeServer.role === "owner" ? (
                       <button
                         type="button"
-                        onClick={() => void handleDeleteChannel(ch)}
-                        title={`Excluir #${ch.name}`}
-                        aria-label={`Excluir canal ${ch.name}`}
-                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger-text)] group-hover:opacity-100 cursor-pointer"
+                        onClick={() => {
+                          setEditingChannel(ch);
+                          setEditChannelName(ch.name);
+                        }}
+                        title={`Opções de #${ch.name}`}
+                        aria-label={`Opções do canal ${ch.name}`}
+                        className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)] group-hover:opacity-100 cursor-pointer"
                       >
-                        <Trash2 className="h-3 w-3" />
+                        <Settings className="h-3 w-3" />
                       </button>
                     ) : null}
                   </li>
@@ -1256,13 +1559,49 @@ export function PulseWorkspace() {
                 const peers = voiceParticipants.filter(
                   (p) => p.channelId === ch.id
                 );
+                const isDragOver =
+                  dragOverChannelId === ch.id &&
+                  draggingChannel?.type === "voice";
                 return (
-                  <li key={ch.id} className="space-y-1">
-                    <div className="group flex items-center gap-1">
+                  <li
+                    key={ch.id}
+                    draggable={activeServer.role === "owner"}
+                    onDragStart={() =>
+                      setDraggingChannel({ id: ch.id, type: "voice" })
+                    }
+                    onDragOver={(e) => {
+                      if (draggingChannel?.type === "voice") {
+                        e.preventDefault();
+                        setDragOverChannelId(ch.id);
+                      }
+                    }}
+                    onDragLeave={() => setDragOverChannelId(null)}
+                    onDrop={(e) => {
+                      e.preventDefault();
+                      void handleDropChannel(ch.id, "voice");
+                    }}
+                    onDragEnd={() => {
+                      setDraggingChannel(null);
+                      setDragOverChannelId(null);
+                    }}
+                    className={`space-y-1 rounded-xl transition ${
+                      isDragOver ? "ring-2 ring-[#0066FF]" : ""
+                    }`}
+                  >
+                    <div className="group flex items-center gap-0.5">
+                      {activeServer.role === "owner" &&
+                      voiceChannels.length > 1 ? (
+                        <span
+                          title="Arraste para reordenar"
+                          className="flex h-7 w-4 shrink-0 cursor-grab items-center justify-center text-[var(--text-muted)] opacity-0 transition group-hover:opacity-70 active:cursor-grabbing"
+                        >
+                          <GripVertical className="h-3 w-3" />
+                        </span>
+                      ) : null}
                       <button
                         type="button"
                         onClick={() => void handleJoinVoice(ch.id)}
-                        className={`flex h-9 flex-1 items-center justify-between gap-2 rounded-xl px-2.5 text-xs font-bold transition cursor-pointer ${
+                        className={`flex h-9 flex-1 items-center justify-between gap-2 rounded-xl px-2 text-xs font-bold transition cursor-pointer ${
                           joined
                             ? "border border-[var(--status-success-border)] bg-[var(--status-success-soft)] text-[var(--status-success-text)]"
                             : "text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
@@ -1278,15 +1617,18 @@ export function PulseWorkspace() {
                           </span>
                         ) : null}
                       </button>
-                      {activeServer.role === "owner" && voiceChannels.length > 1 ? (
+                      {activeServer.role === "owner" ? (
                         <button
                           type="button"
-                          onClick={() => void handleDeleteChannel(ch)}
-                          title={`Excluir sala ${ch.name}`}
-                          aria-label={`Excluir canal ${ch.name}`}
-                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger-text)] group-hover:opacity-100 cursor-pointer"
+                          onClick={() => {
+                            setEditingChannel(ch);
+                            setEditChannelName(ch.name);
+                          }}
+                          title={`Opções da sala ${ch.name}`}
+                          aria-label={`Opções do canal ${ch.name}`}
+                          className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-[var(--text-muted)] opacity-0 transition hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)] group-hover:opacity-100 cursor-pointer"
                         >
-                          <Trash2 className="h-3 w-3" />
+                          <Settings className="h-3 w-3" />
                         </button>
                       ) : null}
                     </div>
@@ -2440,6 +2782,73 @@ export function PulseWorkspace() {
             );
           })()
         : null}
+      {/* Modal: Opções do Canal (Renomear & Excluir) */}
+      {editingChannel && activeServer ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setEditingChannel(null);
+          }}
+        >
+          <div className="impact-card w-full max-w-sm space-y-4 p-6">
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-lg font-extrabold">
+                Opções do Canal
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditingChannel(null)}
+                aria-label="Fechar"
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleRenameChannel} className="space-y-3">
+              <div className="space-y-1.5">
+                <label className="text-xs font-bold text-[var(--text-muted)] uppercase">
+                  Nome do canal
+                </label>
+                <input
+                  type="text"
+                  value={editChannelName}
+                  onChange={(e) => setEditChannelName(e.target.value)}
+                  autoFocus
+                  className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 text-sm focus:border-[#0066FF] focus:outline-none"
+                />
+              </div>
+              <button
+                type="submit"
+                className="h-10 w-full rounded-full bg-[#0066FF] text-xs font-extrabold text-white hover:bg-[#1a75ff] cursor-pointer"
+              >
+                Salvar nome
+              </button>
+            </form>
+
+            {(editingChannel.type === "text" && textChannels.length > 1) ||
+            (editingChannel.type === "voice" && voiceChannels.length > 1) ? (
+              <div className="border-t border-[var(--border-subtle)] pt-3">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const ch = editingChannel;
+                    setEditingChannel(null);
+                    void handleDeleteChannel(ch);
+                  }}
+                  className="inline-flex h-10 w-full items-center justify-center gap-2 rounded-full border border-[var(--status-danger-border)] bg-[var(--status-danger-soft)] text-xs font-bold text-[var(--status-danger-text)] hover:bg-[#F83A3A] hover:text-white cursor-pointer"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  Excluir canal
+                </button>
+              </div>
+            ) : null}
+          </div>
+        </div>
+      ) : null}
+
       {/* Modal: Go Live — Escolher qualidade de transmissão (720p/1080p, 30/60 FPS, áudio) */}
       <ScreenShareModal
         open={goLiveModalOpen}
