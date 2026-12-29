@@ -70,14 +70,15 @@ export async function POST(req: Request) {
         WHERE channel_id = ${channelId}::uuid AND user_id = ${user.id}::uuid
       `;
     } else {
-      // Entrada explícita em um canal: remove de outros canais e limpa sinais antigos para evitar handshake corrompido
+      // Entrada explícita em um canal: remove de outros canais e limpa apenas sinais antigos enviados por este usuário
       await sql`
         DELETE FROM pulse_voice_participants
         WHERE user_id = ${user.id}::uuid AND channel_id <> ${channelId}::uuid
       `;
       await sql`
         DELETE FROM pulse_rtc_signals
-        WHERE from_user_id = ${user.id}::uuid OR to_user_id = ${user.id}::uuid
+        WHERE from_user_id = ${user.id}::uuid
+          AND created_at < now() - interval '5 seconds'
       `;
 
       await sql`

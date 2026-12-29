@@ -6,18 +6,30 @@ import type { VoiceParticipantDto } from "@/lib/types";
 const ICE_SERVERS: RTCIceServer[] = [
   { urls: "stun:stun.l.google.com:19302" },
   { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+  // Relays TURN públicos gratuitos (UDP + TCP 80/443) para atravessar CGNAT / 4G / firewalls no Brasil
+  {
+    urls: [
+      "turn:openrelay.metered.ca:80",
+      "turn:openrelay.metered.ca:443",
+      "turn:openrelay.metered.ca:443?transport=tcp",
+    ],
+    username: "openrelayproject",
+    credential: "openrelayproject",
+  },
 ];
 
 export interface RemoteMediaState {
   userId: string;
   audioStream: MediaStream | null;
   screenStream: MediaStream | null;
+  connectionState: "connecting" | "connected" | "failed";
 }
 
 interface SignalRow {
   id: number;
   fromUserId: string;
-  kind: "offer" | "answer" | "ice";
+  kind: "offer" | "answer" | "ice" | "hello";
   payload: unknown;
 }
 
@@ -98,11 +110,11 @@ export class PulseVoiceRoom {
 
     this.heartbeatTimer = window.setInterval(() => {
       void this.sendHeartbeat();
-    }, 5000);
+    }, 3000);
 
     this.signalTimer = window.setInterval(() => {
       void this.pollSignals();
-    }, 900);
+    }, 800);
   }
 
   setMuted(muted: boolean) {
@@ -314,12 +326,27 @@ export class PulseVoiceRoom {
         }
       }
 
-      // Conecta a novos peers (oferta determinística: menor userId inicia)
+      // Conecta a novos peers (oferta determinística: menor userId inicia;
+      // maior userId envia 'hello' para disparar nova oferta imediata caso o outro já estivesse na sala)
       for (const peer of list) {
         if (peer.userId === this.myUserId) continue;
-        if (!this.peers.has(peer.userId) && this.myUserId < peer.userId) {
-          const pc = this.createPeerConnection(peer.userId);
-          await this.renegotiate(peer.userId, pc);
+        if (!this.peers.has(peer.userId)) {
+          if (this.myUserId < peer.userId) {
+            const pc = this.createPeerConnection(peer.userId);
+            await this.renegotiate(peer.userId, pc);
+          } else {
+            // Cria o slot de status "connecting" e avisa o offerer que chegamos
+            if (!this.remotes.has(peer.userId)) {
+              this.remotes.set(peer.userId, {
+                userId: peer.userId,
+                audioStream: null,
+                screenStream: null,
+                connectionState: "connecting",
+              });
+              this.emitRemotes();
+            }
+            await this.sendSignal(peer.userId, "hello", { ts: Date.now() });
+          }
         }
       }
     } catch {
@@ -348,15 +375,36 @@ export class PulseVoiceRoom {
       }
     }
 
-    pc.onconnectionstatechange = () => {
-      if (pc.connectionState === "failed") {
+    const updateConnState = () => {
+      const ice = pc.iceConnectionState;
+      const conn = pc.connectionState;
+      const cur = this.remotes.get(peerId) ?? {
+        userId: peerId,
+        audioStream: null,
+        screenStream: null,
+        connectionState: "connecting" as const,
+      };
+      if (
+        ice === "connected" ||
+        ice === "completed" ||
+        conn === "connected"
+      ) {
+        cur.connectionState = "connected";
+        this.remotes.set(peerId, { ...cur });
+        this.emitRemotes();
+      } else if (ice === "failed" || conn === "failed") {
         pc.close();
         this.peers.delete(peerId);
         this.pendingIce.delete(peerId);
-        this.remotes.delete(peerId);
+        cur.connectionState = "failed";
+        cur.audioStream = null;
+        this.remotes.set(peerId, { ...cur });
         this.emitRemotes();
       }
     };
+
+    pc.onconnectionstatechange = updateConnState;
+    pc.oniceconnectionstatechange = updateConnState;
 
     pc.onicecandidate = (e) => {
       if (e.candidate) {
@@ -369,6 +417,7 @@ export class PulseVoiceRoom {
         userId: peerId,
         audioStream: null,
         screenStream: null,
+        connectionState: "connected" as const,
       };
       if (e.track.kind === "video") {
         const videoStream = e.streams[0] ?? new MediaStream([e.track]);
@@ -433,6 +482,38 @@ export class PulseVoiceRoom {
   }
 
   private async handleSignal(sig: SignalRow) {
+    // Se o outro peer acabou de entrar/reentrar ('hello') e nós somos o offerer, recria a conexão limpa
+    if (sig.kind === "hello") {
+      if (this.myUserId < sig.fromUserId) {
+        const old = this.peers.get(sig.fromUserId);
+        if (old && old.iceConnectionState !== "connected" && old.iceConnectionState !== "completed") {
+          old.close();
+          this.peers.delete(sig.fromUserId);
+          this.pendingIce.delete(sig.fromUserId);
+        }
+        if (!this.peers.has(sig.fromUserId)) {
+          const freshPc = this.createPeerConnection(sig.fromUserId);
+          await this.renegotiate(sig.fromUserId, freshPc);
+        }
+      }
+      return;
+    }
+
+    // Se chegou um novo offer de um peer cuja conexão anterior travou, recria antes de aceitar
+    if (sig.kind === "offer") {
+      const existing = this.peers.get(sig.fromUserId);
+      if (
+        existing &&
+        (existing.signalingState !== "stable" ||
+          existing.iceConnectionState === "failed" ||
+          existing.iceConnectionState === "disconnected")
+      ) {
+        existing.close();
+        this.peers.delete(sig.fromUserId);
+        this.pendingIce.delete(sig.fromUserId);
+      }
+    }
+
     const pc = this.createPeerConnection(sig.fromUserId);
     try {
       if (sig.kind === "offer") {
@@ -467,7 +548,7 @@ export class PulseVoiceRoom {
 
   private async sendSignal(
     toUserId: string,
-    kind: "offer" | "answer" | "ice",
+    kind: "offer" | "answer" | "ice" | "hello",
     payload: unknown
   ) {
     await fetch("/api/voice/signal", {

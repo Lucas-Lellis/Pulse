@@ -65,7 +65,7 @@ export async function POST(req: Request) {
     if (
       !body.channelId ||
       !body.toUserId ||
-      !["offer", "answer", "ice"].includes(String(body.kind))
+      !["offer", "answer", "ice", "hello"].includes(String(body.kind))
     ) {
       return NextResponse.json({ detail: "Sinal inválido." }, { status: 400 });
     }

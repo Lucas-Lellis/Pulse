@@ -193,14 +193,29 @@ function RemoteAudioPlayer({
     };
   }, [stream, deafened, localMuted, volumePct]);
 
-  // 1. Sempre anexa o stream ao <audio> nativo (obrigatório no Chrome para decodificar áudio WebRTC)
+  // 1. Sempre anexa o stream ao <audio> nativo + desbloqueio automático de autoplay
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
     el.srcObject = stream;
-    el.play().catch(() => undefined);
+
+    const tryPlay = () => {
+      el.play().catch(() => undefined);
+    };
+    tryPlay();
+
+    const unlock = () => {
+      tryPlay();
+      if (ctxRef.current?.state === "suspended") {
+        void ctxRef.current.resume().catch(() => undefined);
+      }
+    };
+    window.addEventListener("pointerdown", unlock, { passive: true });
+    window.addEventListener("keydown", unlock, { passive: true });
 
     return () => {
+      window.removeEventListener("pointerdown", unlock);
+      window.removeEventListener("keydown", unlock);
       el.srcObject = null;
     };
   }, [stream]);
@@ -1570,11 +1585,14 @@ export function PulseWorkspace() {
               </div>
             ) : null}
 
-            {/* Cards de Participantes com indicador visual forte de fala e escuta */}
+            {/* Cards de Participantes com indicador visual forte de fala, escuta e status da conexão */}
             <div className="flex flex-wrap gap-2.5">
               {activeVoicePeers.map((p) => {
                 const isSpeaking = Boolean(speakingPeers[p.userId]);
                 const isMe = p.userId === user.id;
+                const remoteState = !isMe
+                  ? remotes.find((r) => r.userId === p.userId)
+                  : null;
                 return (
                   <button
                     key={p.userId}
@@ -1614,6 +1632,12 @@ export function PulseWorkspace() {
                             ? "text-[#4ade80]"
                             : p.muted
                             ? "text-[var(--status-danger-text)]"
+                            : remoteState?.connectionState === "failed"
+                            ? "text-[var(--status-danger-text)]"
+                            : !isMe &&
+                              (!remoteState ||
+                                remoteState.connectionState === "connecting")
+                            ? "text-[var(--status-warning-text)]"
                             : "text-[var(--text-muted)]"
                         }`}
                       >
@@ -1625,7 +1649,12 @@ export function PulseWorkspace() {
                           ? "Mutado"
                           : isMe
                           ? "Microfone pronto"
-                          : "Na sala"}
+                          : remoteState?.connectionState === "failed"
+                          ? "Reconectando áudio..."
+                          : remoteState?.connectionState === "connected" ||
+                            remoteState?.audioStream
+                          ? "Áudio conectado"
+                          : "Conectando áudio..."}
                       </p>
                     </div>
 
