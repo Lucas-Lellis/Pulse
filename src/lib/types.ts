@@ -42,6 +42,8 @@ export interface ChannelDto {
   serverId: string;
   name: string;
   topic?: string | null;
+  allowedRoleId?: string | null;
+  lastMessageAt?: string | null;
   type: ChannelType;
   position: number;
 }

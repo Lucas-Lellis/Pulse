@@ -60,6 +60,7 @@ class PulseLiveKitRoom implements VoiceSessionController {
   private room: Room | null = null;
   private remotes = new Map<string, RemoteMediaState>();
   private heartbeatTimer: number | null = null;
+  private pingTimer: number | null = null;
   private muted = false;
   private deafened = false;
   private screenSharing = false;
@@ -221,9 +222,13 @@ class PulseLiveKitRoom implements VoiceSessionController {
     }
 
     await this.sendHeartbeat();
+    void this.sampleVoicePing();
     this.heartbeatTimer = window.setInterval(() => {
       void this.sendHeartbeat();
     }, 4000);
+    this.pingTimer = window.setInterval(() => {
+      void this.sampleVoicePing();
+    }, 2500);
   }
 
   setMuted(muted: boolean) {
@@ -358,6 +363,7 @@ class PulseLiveKitRoom implements VoiceSessionController {
   async leave(opts?: { skipServerDelete?: boolean }): Promise<void> {
     this.closed = true;
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
+    if (this.pingTimer) window.clearInterval(this.pingTimer);
     await this.room?.disconnect().catch(() => undefined);
     this.room = null;
     this.remotes.clear();
@@ -369,10 +375,59 @@ class PulseLiveKitRoom implements VoiceSessionController {
     }
   }
 
+  private async sampleVoicePing() {
+    if (this.closed || !this.room) return;
+    try {
+      const engine = (
+        this.room as unknown as {
+          engine?: {
+            pcManager?: {
+              publisher?: { getStats?: () => Promise<RTCStatsReport> };
+              subscriber?: { getStats?: () => Promise<RTCStatsReport> };
+            };
+          };
+        }
+      ).engine;
+      const transport =
+        engine?.pcManager?.publisher ?? engine?.pcManager?.subscriber;
+      const stats = await transport?.getStats?.();
+      if (!stats) return;
+
+      let rttMs: number | null = null;
+      stats.forEach((report) => {
+        if (report.type === "candidate-pair") {
+          const pair = report as {
+            state?: string;
+            nominated?: boolean;
+            currentRoundTripTime?: number;
+          };
+          if (
+            pair.state === "succeeded" &&
+            typeof pair.currentRoundTripTime === "number" &&
+            pair.currentRoundTripTime > 0
+          ) {
+            const ms = Math.max(1, Math.round(pair.currentRoundTripTime * 1000));
+            if (pair.nominated || rttMs === null || ms < rttMs) {
+              rttMs = ms;
+            }
+          }
+        }
+      });
+
+      if (rttMs !== null) {
+        this.lastPingMs = rttMs;
+        const quality: VoiceConnectionQuality =
+          rttMs <= 80 ? "excellent" : rttMs <= 160 ? "good" : "poor";
+        this.opts.onPingChange?.(rttMs, quality);
+      }
+    } catch {
+      // noop
+    }
+  }
+
   private async sendHeartbeat() {
     if (this.closed) return;
     try {
-      const t0 = performance.now();
       const res = await fetch("/api/voice", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -384,11 +439,6 @@ class PulseLiveKitRoom implements VoiceSessionController {
           isHeartbeat: this.hasJoined,
         }),
       });
-      const rtt = Math.max(1, Math.round(performance.now() - t0));
-      this.lastPingMs = rtt;
-      const quality: VoiceConnectionQuality =
-        rtt <= 90 ? "excellent" : rtt <= 200 ? "good" : "poor";
-      this.opts.onPingChange?.(rtt, quality);
       if (!res.ok) return;
       this.hasJoined = true;
       const data = (await res.json()) as {

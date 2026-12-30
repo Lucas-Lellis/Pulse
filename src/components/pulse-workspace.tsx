@@ -6,7 +6,10 @@ import {
   BarChart2,
   Calendar,
   Check,
+  ChevronDown,
+  ChevronRight,
   Copy,
+  Download,
   ExternalLink,
   FileText,
   Gamepad2,
@@ -15,6 +18,7 @@ import {
   HeadphoneOff,
   Headphones,
   ImagePlus,
+  Lock,
   LogOut,
   Menu,
   MessageSquare,
@@ -53,6 +57,7 @@ import { usePulse } from "@/components/pulse-providers";
 import { QuickSwitcherModal } from "@/components/quick-switcher-modal";
 import { RichMessageContent } from "@/components/rich-message-content";
 import { ScreenShareModal } from "@/components/screen-share-modal";
+import { ServerSearchModal } from "@/components/server-search-modal";
 import { SquadEventsModal } from "@/components/squad-events-modal";
 import { UserSettingsModal } from "@/components/user-settings-modal";
 import { VoiceStagePanel } from "@/components/voice-stage-panel";
@@ -389,7 +394,89 @@ export function PulseWorkspace() {
   const [newRoleColor, setNewRoleColor] = useState("#0066FF");
   const [customSounds, setCustomSounds] = useState<CustomSoundDto[]>([]);
   const [editChannelTopic, setEditChannelTopic] = useState("");
+  const [editChannelRoleId, setEditChannelRoleId] = useState<string>("");
+  const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
+  const [textCatOpen, setTextCatOpen] = useState(true);
+  const [voiceCatOpen, setVoiceCatOpen] = useState(true);
+  const [lastReadByChannel, setLastReadByChannel] = useState<Record<string, number>>({});
+  const [installPromptEvent, setInstallPromptEvent] = useState<{
+    prompt: () => Promise<void>;
+    userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+  } | null>(null);
+  const [isInstalledPwa, setIsInstalledPwa] = useState(false);
+  const [installHelpOpen, setInstallHelpOpen] = useState(false);
   const channelFileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Captura evento nativo de instalação PWA (Chrome/Edge/Android/Desktop)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const standalone =
+      window.matchMedia("(display-mode: standalone)").matches ||
+      Boolean((window.navigator as Navigator & { standalone?: boolean }).standalone);
+    setIsInstalledPwa(standalone);
+
+    const onBeforeInstall = (e: Event) => {
+      e.preventDefault();
+      setInstallPromptEvent(
+        e as unknown as {
+          prompt: () => Promise<void>;
+          userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+        }
+      );
+    };
+    const onAppInstalled = () => {
+      setIsInstalledPwa(true);
+      setInstallPromptEvent(null);
+      toast("Pulse instalado com sucesso!", "success");
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    window.addEventListener("appinstalled", onAppInstalled);
+    return () => {
+      window.removeEventListener("beforeinstallprompt", onBeforeInstall);
+      window.removeEventListener("appinstalled", onAppInstalled);
+    };
+  }, [toast]);
+
+  async function handleInstallPulseApp() {
+    if (installPromptEvent) {
+      await installPromptEvent.prompt();
+      const choice = await installPromptEvent.userChoice.catch(() => ({
+        outcome: "dismissed" as const,
+      }));
+      if (choice.outcome === "accepted") {
+        setIsInstalledPwa(true);
+        setInstallPromptEvent(null);
+      }
+      return;
+    }
+    setInstallHelpOpen(true);
+  }
+
+  // Registra Service Worker (/sw.js) para notificações push e carrega histórico de leitura
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if ("serviceWorker" in navigator) {
+      navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+    }
+    try {
+      const raw = localStorage.getItem("pulse_last_read_v1");
+      if (raw) setLastReadByChannel(JSON.parse(raw) as Record<string, number>);
+    } catch {
+      // noop
+    }
+  }, []);
+
+  const markChannelRead = useCallback((channelId: string) => {
+    setLastReadByChannel((prev) => {
+      const next = { ...prev, [channelId]: Date.now() };
+      try {
+        localStorage.setItem("pulse_last_read_v1", JSON.stringify(next));
+      } catch {
+        // noop
+      }
+      return next;
+    });
+  }, []);
   const generalFileInputRef = useRef<HTMLInputElement | null>(null);
   const customSoundsRef = useRef<CustomSoundDto[]>([]);
   const lastTypingSentRef = useRef(0);
@@ -445,6 +532,7 @@ export function PulseWorkspace() {
 
   useEffect(() => {
     setEditChannelTopic(editingChannel?.topic ?? "");
+    setEditChannelRoleId(editingChannel?.allowedRoleId ?? "");
   }, [editingChannel]);
 
   // Cache em memória para troca instantânea (0ms) de servidores e canais + prefetch no hover
@@ -787,13 +875,17 @@ export function PulseWorkspace() {
     [fetchChannelMessages]
   );
 
-  const handleSelectTextChannel = useCallback((channelId: string) => {
-    activeTextChannelIdRef.current = channelId;
-    setActiveTextChannelId(channelId);
-    setMobileMenuOpen(false);
-    setReplyingTo(null);
-    setMessages(messagesCacheRef.current.get(channelId) ?? []);
-  }, []);
+  const handleSelectTextChannel = useCallback(
+    (channelId: string) => {
+      activeTextChannelIdRef.current = channelId;
+      setActiveTextChannelId(channelId);
+      setMobileMenuOpen(false);
+      setReplyingTo(null);
+      setMessages(messagesCacheRef.current.get(channelId) ?? []);
+      markChannelRead(channelId);
+    },
+    [markChannelRead]
+  );
 
   // 4. Chat em tempo real via SSE (sem polling de 2s!) + indicador de "digitando..." + som de menção
   useEffect(() => {
@@ -1671,6 +1763,7 @@ export function PulseWorkspace() {
         channelId: editingChannel.id,
         channelName: editChannelName.trim(),
         channelTopic: editChannelTopic.trim() || null,
+        allowedRoleId: editChannelRoleId || null,
       }),
     });
     const data = (await res.json()) as {
@@ -1954,6 +2047,22 @@ export function PulseWorkspace() {
     extra?: { targetChannelId?: string; serverMuted?: boolean }
   ) {
     if (!activeServer) return;
+
+    // Se o próprio usuário está se movendo ou desconectando, executa localmente em 0ms
+    // (evita race condition com o heartbeat da sala anterior / efeito ping-pong)
+    if (user && targetUserId === user.id) {
+      if (action === "move" && extra?.targetChannelId) {
+        setSelectedPersonId(null);
+        await handleJoinVoice(extra.targetChannelId);
+        return;
+      }
+      if (action === "disconnect") {
+        setSelectedPersonId(null);
+        await handleLeaveVoice();
+        return;
+      }
+    }
+
     const res = await fetch("/api/voice", {
       method: "PATCH",
       headers: { "Content-Type": "application/json" },
@@ -2137,6 +2246,17 @@ export function PulseWorkspace() {
         </div>
 
         <div className="flex flex-col items-center gap-2">
+          {!isInstalledPwa ? (
+            <button
+              type="button"
+              onClick={() => void handleInstallPulseApp()}
+              title="Instalar app Pulse (Desktop / Celular)"
+              aria-label="Instalar app Pulse"
+              className="flex h-10 w-10 items-center justify-center rounded-full border border-[#0066FF]/60 bg-[#0066FF]/15 text-[#4d94ff] shadow-[0_6px_16px_-4px_rgba(0,102,255,0.45)] transition hover:bg-[#0066FF] hover:text-white cursor-pointer"
+            >
+              <Download className="h-4 w-4" />
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => setUserSettingsOpen(true)}
@@ -2283,12 +2403,21 @@ export function PulseWorkspace() {
 
         {/* Lista de Canais */}
         <div className="flex-1 space-y-5 overflow-y-auto px-3 py-4">
-          {/* Texto */}
+          {/* Texto (Categoria colapsável + Badge de não lidas + Cadeado de cargo) */}
           <div>
             <div className="mb-1.5 flex items-center justify-between px-2">
-              <span className="text-[11px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
-                Canais de Texto
-              </span>
+              <button
+                type="button"
+                onClick={() => setTextCatOpen((v) => !v)}
+                className="flex items-center gap-1 text-[11px] font-bold tracking-wider text-[var(--text-muted)] uppercase hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {textCatOpen ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+                <span>Canais de Texto</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setChannelModalType("text")}
@@ -2298,9 +2427,15 @@ export function PulseWorkspace() {
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
+            {textCatOpen ? (
             <ul className="space-y-0.5">
               {textChannels.map((ch) => {
                 const active = ch.id === activeTextChannelId;
+                const hasUnread =
+                  !active &&
+                  Boolean(ch.lastMessageAt) &&
+                  Date.parse(ch.lastMessageAt!) >
+                    (lastReadByChannel[ch.id] ?? 0);
                 const isDragOver =
                   dragOverChannelId === ch.id &&
                   draggingChannel?.type === "text";
@@ -2349,11 +2484,23 @@ export function PulseWorkspace() {
                       className={`flex h-9 flex-1 items-center gap-2 rounded-xl px-2 text-xs font-bold transition cursor-pointer ${
                         active
                           ? "bg-[#0066FF] text-white"
-                          : "text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
+                          : hasUnread
+                            ? "text-[var(--text-primary)] hover:bg-[var(--surface-card)]"
+                            : "text-[var(--text-secondary)] hover:bg-[var(--surface-card)] hover:text-[var(--text-primary)]"
                       }`}
                     >
-                      <Hash className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                      <span className="truncate">{ch.name}</span>
+                      {ch.allowedRoleId ? (
+                        <Lock className="h-3 w-3 shrink-0 text-amber-400" />
+                      ) : (
+                        <Hash className="h-3.5 w-3.5 shrink-0 opacity-75" />
+                      )}
+                      <span className="flex-1 truncate text-left">{ch.name}</span>
+                      {hasUnread ? (
+                        <span
+                          title="Mensagens não lidas"
+                          className="h-2 w-2 shrink-0 rounded-full bg-[#0066FF]"
+                        />
+                      ) : null}
                     </button>
                     {activeServer.role === "owner" ? (
                       <button
@@ -2373,14 +2520,24 @@ export function PulseWorkspace() {
                 );
               })}
             </ul>
+            ) : null}
           </div>
 
-          {/* Voz & Tela */}
+          {/* Voz & Tela (Categoria colapsável) */}
           <div>
             <div className="mb-1.5 flex items-center justify-between px-2">
-              <span className="text-[11px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
-                Voz &amp; Tela
-              </span>
+              <button
+                type="button"
+                onClick={() => setVoiceCatOpen((v) => !v)}
+                className="flex items-center gap-1 text-[11px] font-bold tracking-wider text-[var(--text-muted)] uppercase hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                {voiceCatOpen ? (
+                  <ChevronDown className="h-3 w-3" />
+                ) : (
+                  <ChevronRight className="h-3 w-3" />
+                )}
+                <span>Voz &amp; Tela</span>
+              </button>
               <button
                 type="button"
                 onClick={() => setChannelModalType("voice")}
@@ -2390,6 +2547,7 @@ export function PulseWorkspace() {
                 <Plus className="h-3.5 w-3.5" />
               </button>
             </div>
+            {voiceCatOpen ? (
             <ul className="space-y-1">
               {voiceChannels.map((ch) => {
                 const joined = ch.id === activeVoiceChannelId;
@@ -2525,6 +2683,7 @@ export function PulseWorkspace() {
                 );
               })}
             </ul>
+            ) : null}
           </div>
         </div>
 
@@ -2750,6 +2909,16 @@ export function PulseWorkspace() {
             >
               <Search className="h-3.5 w-3.5" />
               <span className="font-mono-data text-[10px]">Ctrl+K</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setGlobalSearchOpen(true)}
+              title="Busca Global de Mensagens no Servidor"
+              className="hidden h-9 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 text-xs font-bold text-[var(--text-muted)] hover:border-[#0066FF] hover:text-[var(--text-primary)] lg:inline-flex cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span>Busca Global</span>
             </button>
 
             <button
@@ -4393,6 +4562,46 @@ export function PulseWorkspace() {
                   />
                 </div>
               ) : null}
+              {serverRoles.length > 0 ? (
+                <div className="space-y-1.5">
+                  <label className="flex items-center gap-1 text-xs font-bold text-[var(--text-muted)] uppercase">
+                    <Lock className="h-3 w-3" />
+                    Permissão por cargo (canal privado)
+                  </label>
+                  <div className="flex flex-wrap gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => setEditChannelRoleId("")}
+                      className={`h-8 rounded-full border px-3 text-[11px] font-bold cursor-pointer ${
+                        !editChannelRoleId
+                          ? "border-[#0066FF] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                          : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      Público (todos)
+                    </button>
+                    {serverRoles.map((r) => (
+                      <button
+                        key={r.id}
+                        type="button"
+                        onClick={() => setEditChannelRoleId(r.id)}
+                        className={`h-8 rounded-full border px-3 text-[11px] font-bold cursor-pointer ${
+                          editChannelRoleId === r.id
+                            ? "border-transparent text-white"
+                            : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
+                        }`}
+                        style={
+                          editChannelRoleId === r.id
+                            ? { backgroundColor: r.color }
+                            : undefined
+                        }
+                      >
+                        🔒 {r.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
               <button
                 type="submit"
                 className="h-10 w-full rounded-full bg-[#0066FF] text-xs font-extrabold text-white hover:bg-[#1a75ff] cursor-pointer"
@@ -4559,15 +4768,75 @@ export function PulseWorkspace() {
         onOpenHome={() => setViewMode("home")}
       />
 
-      {/* Eventos / Jogatinas do Squad */}
+      {/* Modal: Instruções de Instalação PWA (fallback iOS / navegador sem prompt nativo) */}
+      {installHelpOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setInstallHelpOpen(false);
+          }}
+        >
+          <div className="impact-card w-full max-w-sm space-y-4 rounded-3xl p-6">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Download className="h-4 w-4 text-[var(--accent-text)]" />
+                <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                  Instalar o App Pulse
+                </h2>
+              </div>
+              <button
+                type="button"
+                onClick={() => setInstallHelpOpen(false)}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+              <p>
+                <strong className="text-[var(--text-primary)]">No PC (Chrome / Edge):</strong>{" "}
+                clique no ícone de computador com seta na barra de endereço (canto superior direito) e escolha <strong>Instalar</strong>.
+              </p>
+              <p>
+                <strong className="text-[var(--text-primary)]">No iPhone (Safari):</strong>{" "}
+                toque em <strong>Compartilhar</strong> e depois em <strong>Adicionar à Tela de Início</strong>.
+              </p>
+              <p>
+                <strong className="text-[var(--text-primary)]">No Android (Chrome):</strong>{" "}
+                toque no menu <strong>⋮</strong> e escolha <strong>Instalar aplicativo</strong>.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setInstallHelpOpen(false)}
+              className="h-10 w-full rounded-full bg-[#0066FF] text-xs font-extrabold text-white hover:bg-[#1a75ff] cursor-pointer"
+            >
+              Entendi
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      {/* Eventos / Jogatinas do Squad + Busca Global */}
       {activeServer ? (
-        <SquadEventsModal
-          open={eventsModalOpen}
-          onClose={() => setEventsModalOpen(false)}
-          serverId={activeServer.id}
-          serverName={activeServer.name}
-          myUserId={user.id}
-        />
+        <>
+          <SquadEventsModal
+            open={eventsModalOpen}
+            onClose={() => setEventsModalOpen(false)}
+            serverId={activeServer.id}
+            serverName={activeServer.name}
+            myUserId={user.id}
+          />
+          <ServerSearchModal
+            open={globalSearchOpen}
+            onClose={() => setGlobalSearchOpen(false)}
+            serverId={activeServer.id}
+            serverName={activeServer.name}
+            onJumpToChannel={(chId) => handleSelectTextChannel(chId)}
+          />
+        </>
       ) : null}
     </div>
   );

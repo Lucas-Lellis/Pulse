@@ -35,10 +35,18 @@ export async function GET(
 
   const [channels, members, voiceRows, roleRows, memberRoleRows] = await Promise.all([
     sql`
-      SELECT id, server_id, name, topic, type, position
-      FROM pulse_channels
-      WHERE server_id = ${serverId}::uuid
-      ORDER BY type ASC, position ASC, created_at ASC
+      SELECT
+        c.id,
+        c.server_id,
+        c.name,
+        c.topic,
+        c.allowed_role_id,
+        c.type,
+        c.position,
+        (SELECT MAX(m.created_at) FROM pulse_messages m WHERE m.channel_id = c.id) AS last_message_at
+      FROM pulse_channels c
+      WHERE c.server_id = ${serverId}::uuid
+      ORDER BY c.type ASC, c.position ASC, c.created_at ASC
     `,
     sql`
       SELECT
@@ -107,17 +115,30 @@ export async function GET(
     rolesByUser.set(uid, list);
   }
 
+  const myRoleIds = new Set(
+    (rolesByUser.get(user.id) ?? []).map((r) => r.id)
+  );
+  const isServerOwner = membership[0].role === "owner";
+
   return NextResponse.json(
     {
       roles,
-      channels: channels.map((c) => ({
-        id: c.id as string,
-        serverId: c.server_id as string,
-        name: c.name as string,
-        topic: (c.topic as string | null) ?? null,
-        type: c.type as "text" | "voice",
-        position: Number(c.position ?? 0),
-      })),
+      channels: channels
+        .filter((c) => {
+          const reqRole = (c.allowed_role_id as string | null) ?? null;
+          if (!reqRole || isServerOwner) return true;
+          return myRoleIds.has(reqRole);
+        })
+        .map((c) => ({
+          id: c.id as string,
+          serverId: c.server_id as string,
+          name: c.name as string,
+          topic: (c.topic as string | null) ?? null,
+          allowedRoleId: (c.allowed_role_id as string | null) ?? null,
+          lastMessageAt: c.last_message_at ? String(c.last_message_at) : null,
+          type: c.type as "text" | "voice",
+          position: Number(c.position ?? 0),
+        })),
       members: members.map((m) => {
         const status = (m.presence_status as string | null) ?? "online";
         const uid = m.id as string;
@@ -256,13 +277,19 @@ export async function PATCH(
     channelId?: string;
     channelName?: string;
     channelTopic?: string | null;
+    allowedRoleId?: string | null;
   };
 
-  // Renomear/atualizar tópico de canal específico
-  if (body.channelId && (body.channelName !== undefined || body.channelTopic !== undefined)) {
+  // Renomear/atualizar tópico ou permissão de cargo de canal específico
+  if (
+    body.channelId &&
+    (body.channelName !== undefined ||
+      body.channelTopic !== undefined ||
+      body.allowedRoleId !== undefined)
+  ) {
     const chId = String(body.channelId).trim();
     const [existingCh] = await sql`
-      SELECT id, name, topic, type FROM pulse_channels
+      SELECT id, name, topic, allowed_role_id, type FROM pulse_channels
       WHERE id = ${chId}::uuid AND server_id = ${serverId}::uuid
       LIMIT 1
     `;
@@ -293,11 +320,17 @@ export async function PATCH(
           ? String(body.channelTopic).trim().slice(0, 140)
           : null
         : ((existingCh.topic as string | null) ?? null);
+    const nextAllowedRole =
+      body.allowedRoleId !== undefined
+        ? body.allowedRoleId && String(body.allowedRoleId).trim()
+          ? String(body.allowedRoleId).trim()
+          : null
+        : ((existingCh.allowed_role_id as string | null) ?? null);
     const [updatedCh] = await sql`
       UPDATE pulse_channels
-      SET name = ${cleanName}, topic = ${nextTopic}
+      SET name = ${cleanName}, topic = ${nextTopic}, allowed_role_id = ${nextAllowedRole}::uuid
       WHERE id = ${chId}::uuid AND server_id = ${serverId}::uuid
-      RETURNING id, server_id, name, topic, type, position
+      RETURNING id, server_id, name, topic, allowed_role_id, type, position
     `;
     return NextResponse.json(
       {
@@ -306,6 +339,7 @@ export async function PATCH(
           serverId: updatedCh.server_id as string,
           name: updatedCh.name as string,
           topic: (updatedCh.topic as string | null) ?? null,
+          allowedRoleId: (updatedCh.allowed_role_id as string | null) ?? null,
           type: updatedCh.type as "text" | "voice",
           position: Number(updatedCh.position ?? 0),
         },
