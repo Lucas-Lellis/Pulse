@@ -20,7 +20,10 @@ import {
   Volume2,
   X,
 } from "lucide-react";
-import type { PulseAudioSettings } from "@/lib/audio-settings";
+import {
+  formatKeyCode,
+  type PulseAudioSettings,
+} from "@/lib/audio-settings";
 import type { PulseUser } from "@/lib/types";
 
 interface UserSettingsModalProps {
@@ -77,6 +80,7 @@ export function UserSettingsModal({
   const [testingMic, setTestingMic] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
   const [micError, setMicError] = useState("");
+  const [capturingPttKey, setCapturingPttKey] = useState(false);
   const micStreamRef = useRef<MediaStream | null>(null);
   const micCtxRef = useRef<AudioContext | null>(null);
   const rafRef = useRef<number | null>(null);
@@ -122,7 +126,29 @@ export function UserSettingsModal({
   }
 
   useEffect(() => {
-    if (!open) stopMicTest();
+    if (!capturingPttKey) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code === "Escape") {
+        setCapturingPttKey(false);
+        return;
+      }
+      onAudioSettingsChange({
+        ...audioSettings,
+        pttKey: e.code,
+      });
+      setCapturingPttKey(false);
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [capturingPttKey, audioSettings, onAudioSettingsChange]);
+
+  useEffect(() => {
+    if (!open) {
+      stopMicTest();
+      setCapturingPttKey(false);
+    }
     return () => stopMicTest();
   }, [open]);
 
@@ -631,10 +657,81 @@ export function UserSettingsModal({
                   ) : null}
                 </div>
 
+                {/* Modo de Entrada: Detecção de Voz vs Push-to-Talk */}
+                <div className="space-y-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[var(--text-primary)]">
+                      Modo de entrada de voz
+                    </span>
+                    <span className="font-mono-data text-[10px] font-bold text-[var(--text-muted)]">
+                      Alt+M mutar · Alt+D surdo
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAudioSettingsChange({
+                          ...audioSettings,
+                          inputMode: "voice_activity",
+                        })
+                      }
+                      className={`h-9 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                        audioSettings.inputMode === "voice_activity"
+                          ? "border-[#0066FF] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                          : "border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      Detecção de voz
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onAudioSettingsChange({
+                          ...audioSettings,
+                          inputMode: "push_to_talk",
+                        })
+                      }
+                      className={`h-9 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                        audioSettings.inputMode === "push_to_talk"
+                          ? "border-[#0066FF] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                          : "border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      Push-to-Talk
+                    </button>
+                  </div>
+
+                  {audioSettings.inputMode === "push_to_talk" ? (
+                    <div className="flex items-center justify-between gap-3 pt-1">
+                      <span className="text-xs text-[var(--text-secondary)]">
+                        Segure a tecla para falar na call:
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setCapturingPttKey((v) => !v)}
+                        className={`h-8 min-w-[110px] rounded-lg border px-3 font-mono-data text-xs font-bold transition cursor-pointer ${
+                          capturingPttKey
+                            ? "animate-pulse border-[#F83A3A] bg-[var(--status-danger-soft)] text-[var(--status-danger-text)]"
+                            : "border-[var(--border-default)] bg-[var(--surface-card)] text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {capturingPttKey
+                          ? "Pressione..."
+                          : formatKeyCode(audioSettings.pttKey)}
+                      </button>
+                    </div>
+                  ) : null}
+                </div>
+
                 {/* Filtros de Voz */}
                 <div className="space-y-2">
                   {(
                     [
+                      {
+                        key: "uiSounds",
+                        label: "Sons de call, mute e notificações (SFX)",
+                      },
                       {
                         key: "echoCancellation",
                         label: "Cancelamento de eco",

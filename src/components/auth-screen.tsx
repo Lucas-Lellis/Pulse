@@ -112,7 +112,7 @@ export function AuthScreen() {
             {mode === "login" ? "Entrar no seu Squad" : "Criar sua conta"}
           </h1>
           <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-[var(--text-secondary)] sm:text-sm">
-            Servidores, chat em tempo real, chamadas de voz, tela compartilhada e lançamento direto de jogos.
+            Bate-papo em grupo repleto de diversão e jogos.
           </p>
         </header>
 

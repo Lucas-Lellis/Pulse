@@ -1,6 +1,7 @@
 "use client";
 
 import {
+  ConnectionQuality,
   Room,
   RoomEvent,
   Track,
@@ -26,6 +27,8 @@ export interface VoiceSessionController {
   stopScreenShare(): Promise<void>;
 }
 
+export type VoiceConnectionQuality = "excellent" | "good" | "poor" | "unknown";
+
 export interface CreateVoiceSessionOpts {
   channelId: string;
   myUserId: string;
@@ -38,6 +41,8 @@ export interface CreateVoiceSessionOpts {
   onServerMutedChange?: (serverMuted: boolean) => void;
   onLocalSpeakingChange?: (speaking: boolean) => void;
   onRemoteSpeakingMap?: (speaking: Record<string, boolean>) => void;
+  onPingChange?: (pingMs: number | null, quality: VoiceConnectionQuality) => void;
+  onPeerPresenceSound?: (kind: "peerJoin" | "peerLeave") => void;
 }
 
 class PulseLiveKitRoom implements VoiceSessionController {
@@ -53,6 +58,7 @@ class PulseLiveKitRoom implements VoiceSessionController {
   private screenSharing = false;
   private hasJoined = false;
   private closed = false;
+  private lastPingMs: number | null = null;
 
   constructor(url: string, token: string, opts: CreateVoiceSessionOpts) {
     this.url = url;
@@ -132,9 +138,27 @@ class PulseLiveKitRoom implements VoiceSessionController {
       }
     );
 
+    room.on(RoomEvent.ParticipantConnected, () => {
+      this.opts.onPeerPresenceSound?.("peerJoin");
+    });
+
     room.on(RoomEvent.ParticipantDisconnected, (p: RemoteParticipant) => {
       this.remotes.delete(p.identity);
       this.emitRemotes();
+      this.opts.onPeerPresenceSound?.("peerLeave");
+    });
+
+    room.on(RoomEvent.ConnectionQualityChanged, (quality, participant) => {
+      if (participant.identity !== this.opts.myUserId) return;
+      const mapped: VoiceConnectionQuality =
+        quality === ConnectionQuality.Excellent
+          ? "excellent"
+          : quality === ConnectionQuality.Good
+            ? "good"
+            : quality === ConnectionQuality.Poor || quality === ConnectionQuality.Lost
+              ? "poor"
+              : "unknown";
+      this.opts.onPingChange?.(this.lastPingMs, mapped);
     });
 
     room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
@@ -148,10 +172,18 @@ class PulseLiveKitRoom implements VoiceSessionController {
 
     await room.connect(this.url, this.token);
 
-    try {
-      await room.localParticipant.setMicrophoneEnabled(true);
-    } catch {
+    const startMutedForPtt = cfg?.inputMode === "push_to_talk";
+    if (startMutedForPtt) {
       this.muted = true;
+      await room.localParticipant
+        .setMicrophoneEnabled(false)
+        .catch(() => undefined);
+    } else {
+      try {
+        await room.localParticipant.setMicrophoneEnabled(true);
+      } catch {
+        this.muted = true;
+      }
     }
 
     await this.sendHeartbeat();
@@ -257,6 +289,7 @@ class PulseLiveKitRoom implements VoiceSessionController {
   private async sendHeartbeat() {
     if (this.closed) return;
     try {
+      const t0 = performance.now();
       const res = await fetch("/api/voice", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -268,6 +301,11 @@ class PulseLiveKitRoom implements VoiceSessionController {
           isHeartbeat: this.hasJoined,
         }),
       });
+      const rtt = Math.max(1, Math.round(performance.now() - t0));
+      this.lastPingMs = rtt;
+      const quality: VoiceConnectionQuality =
+        rtt <= 90 ? "excellent" : rtt <= 200 ? "good" : "poor";
+      this.opts.onPingChange?.(rtt, quality);
       if (!res.ok) return;
       this.hasJoined = true;
       const data = (await res.json()) as {

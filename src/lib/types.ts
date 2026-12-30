@@ -58,6 +58,7 @@ export interface MessageDto {
   authorColor: string;
   authorGame: string | null;
   content: string;
+  imageUrl?: string | null;
   gameLaunchTitle: string | null;
   gameLaunchUri: string | null;
   replyToId: string | null;
@@ -108,4 +109,39 @@ export interface SteamSearchResult {
   coverUrl: string;
   heroUrl: string;
   iconUrl: string;
+}
+
+export interface FriendDto {
+  friendshipId: string;
+  userId: string;
+  name: string;
+  email: string;
+  avatarColor: string;
+  currentGame: string | null;
+  isOnline: boolean;
+  status: "accepted" | "pending_incoming" | "pending_outgoing";
+  createdAt: string;
+}
+
+export interface DmThreadDto {
+  id: string;
+  peerId: string;
+  peerName: string;
+  peerColor: string;
+  peerGame: string | null;
+  peerOnline: boolean;
+  lastMessage: string | null;
+  lastMessageAt: string | null;
+  createdAt: string;
+}
+
+export interface DmMessageDto {
+  id: string;
+  threadId: string;
+  senderId: string;
+  senderName: string;
+  senderColor: string;
+  content: string;
+  imageUrl?: string | null;
+  createdAt: string;
 }

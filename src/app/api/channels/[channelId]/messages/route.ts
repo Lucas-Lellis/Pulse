@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { isSafeLaunchUri } from "@/lib/games-presets";
 import { getSessionUser } from "@/lib/server/auth";
 import { getSql } from "@/lib/server/db";
+import { isValidImageUrl, publishTopic } from "@/lib/server/realtime";
 import type { MessageReactionDto } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
@@ -42,6 +43,7 @@ export async function GET(
       m.channel_id,
       m.user_id,
       m.content,
+      m.image_url,
       m.game_launch_title,
       m.game_launch_uri,
       m.reply_to_id,
@@ -102,6 +104,7 @@ export async function GET(
           authorColor: r.author_color as string,
           authorGame: (r.author_game as string | null) ?? null,
           content: r.content as string,
+          imageUrl: (r.image_url as string | null) ?? null,
           gameLaunchTitle: (r.game_launch_title as string | null) ?? null,
           gameLaunchUri: (r.game_launch_uri as string | null) ?? null,
           replyToId,
@@ -140,15 +143,20 @@ export async function POST(
   try {
     const body = (await req.json()) as {
       content?: string;
+      imageUrl?: string | null;
       gameLaunchTitle?: string | null;
       gameLaunchUri?: string | null;
       replyToId?: string | null;
     };
 
     const content = String(body.content ?? "").trim().slice(0, 1500);
-    if (!content) {
+    const imageUrl = isValidImageUrl(body.imageUrl)
+      ? body.imageUrl.trim()
+      : null;
+
+    if (!content && !imageUrl) {
       return NextResponse.json(
-        { detail: "Digite uma mensagem." },
+        { detail: "Digite uma mensagem ou anexe uma imagem." },
         { status: 400 }
       );
     }
@@ -182,38 +190,38 @@ export async function POST(
         replyTo = {
           id: parent.id as string,
           authorName: parent.author_name as string,
-          content: String(parent.content).slice(0, 120),
+          content: String(parent.content || "📷 Imagem").slice(0, 120),
         };
       }
     }
 
     const [created] = await sql`
-      INSERT INTO pulse_messages (channel_id, user_id, content, game_launch_title, game_launch_uri, reply_to_id)
-      VALUES (${channelId}::uuid, ${user.id}::uuid, ${content}, ${gameLaunchTitle}, ${gameLaunchUri}, ${replyTo ? replyTo.id : null}::uuid)
-      RETURNING id, channel_id, user_id, content, game_launch_title, game_launch_uri, reply_to_id, edited_at, created_at
+      INSERT INTO pulse_messages (channel_id, user_id, content, image_url, game_launch_title, game_launch_uri, reply_to_id)
+      VALUES (${channelId}::uuid, ${user.id}::uuid, ${content}, ${imageUrl}, ${gameLaunchTitle}, ${gameLaunchUri}, ${replyTo ? replyTo.id : null}::uuid)
+      RETURNING id, channel_id, user_id, content, image_url, game_launch_title, game_launch_uri, reply_to_id, edited_at, created_at
     `;
 
-    return NextResponse.json(
-      {
-        message: {
-          id: created.id as string,
-          channelId: created.channel_id as string,
-          userId: created.user_id as string,
-          authorName: user.name,
-          authorColor: user.avatarColor,
-          authorGame: user.currentGame,
-          content: created.content as string,
-          gameLaunchTitle: (created.game_launch_title as string | null) ?? null,
-          gameLaunchUri: (created.game_launch_uri as string | null) ?? null,
-          replyToId: replyTo?.id ?? null,
-          replyTo,
-          editedAt: null,
-          reactions: [],
-          createdAt: String(created.created_at),
-        },
-      },
-      { status: 201 }
-    );
+    const messageDto = {
+      id: created.id as string,
+      channelId: created.channel_id as string,
+      userId: created.user_id as string,
+      authorName: user.name,
+      authorColor: user.avatarColor,
+      authorGame: user.currentGame,
+      content: created.content as string,
+      imageUrl: (created.image_url as string | null) ?? null,
+      gameLaunchTitle: (created.game_launch_title as string | null) ?? null,
+      gameLaunchUri: (created.game_launch_uri as string | null) ?? null,
+      replyToId: replyTo?.id ?? null,
+      replyTo,
+      editedAt: null,
+      reactions: [],
+      createdAt: String(created.created_at),
+    };
+
+    publishTopic(`channel:${channelId}`, "message", messageDto);
+
+    return NextResponse.json({ message: messageDto }, { status: 201 });
   } catch (err) {
     console.error("POST /api/channels/[channelId]/messages error:", err);
     return NextResponse.json(
@@ -263,14 +271,14 @@ export async function PATCH(
     );
   }
 
-  return NextResponse.json(
-    {
-      id: updated.id as string,
-      content: updated.content as string,
-      editedAt: String(updated.edited_at),
-    },
-    { status: 200 }
-  );
+  const payload = {
+    id: updated.id as string,
+    content: updated.content as string,
+    editedAt: String(updated.edited_at),
+  };
+  publishTopic(`channel:${channelId}`, "edit", payload);
+
+  return NextResponse.json(payload, { status: 200 });
 }
 
 export async function DELETE(
@@ -303,5 +311,6 @@ export async function DELETE(
       AND channel_id = ${channelId}::uuid
       AND user_id = ${user.id}::uuid
   `;
+  publishTopic(`channel:${channelId}`, "delete", { id: messageId });
   return NextResponse.json({ ok: true }, { status: 200 });
 }

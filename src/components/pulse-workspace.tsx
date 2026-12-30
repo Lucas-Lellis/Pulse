@@ -10,8 +10,10 @@ import {
   Hash,
   HeadphoneOff,
   Headphones,
+  ImagePlus,
   LogOut,
   Menu,
+  MessageSquare,
   Mic,
   MicOff,
   Monitor,
@@ -25,6 +27,7 @@ import {
   Search,
   Send,
   Settings,
+  Signal,
   Sun,
   Moon,
   Trash2,
@@ -34,6 +37,7 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
+import { FriendsDmView } from "@/components/friends-dm-view";
 import { GameHubView } from "@/components/game-hub-view";
 import { usePulse } from "@/components/pulse-providers";
 import { ScreenShareModal } from "@/components/screen-share-modal";
@@ -41,10 +45,13 @@ import { UserSettingsModal } from "@/components/user-settings-modal";
 import { VoiceStagePanel } from "@/components/voice-stage-panel";
 import {
   DEFAULT_AUDIO_SETTINGS,
+  formatKeyCode,
   loadAudioSettings,
   saveAudioSettings,
   type PulseAudioSettings,
 } from "@/lib/audio-settings";
+import { compressImageFile } from "@/lib/image-utils";
+import { playPulseSfx } from "@/lib/sound-effects";
 import type {
   ChannelDto,
   GameShortcutDto,
@@ -56,6 +63,7 @@ import type {
 } from "@/lib/types";
 import {
   createPulseVoiceSession,
+  type VoiceConnectionQuality,
   type VoiceSessionController,
 } from "@/lib/voice-engine";
 import type {
@@ -64,6 +72,39 @@ import type {
 } from "@/lib/webrtc-room";
 
 const QUICK_REACTIONS = ["🔥", "🎮", "😂", "👍", "❤️"];
+
+function doesMessageMentionUser(content: string, userName: string): boolean {
+  if (!content) return false;
+  const lower = content.toLowerCase();
+  if (lower.includes("@everyone") || lower.includes("@todos")) return true;
+  const cleanName = userName.trim().toLowerCase();
+  if (!cleanName) return false;
+  const firstWord = cleanName.split(/\s+/)[0];
+  return (
+    lower.includes(`@${cleanName}`) ||
+    (firstWord.length >= 2 && lower.includes(`@${firstWord}`))
+  );
+}
+
+function renderMessageWithMentions(content: string, myName: string) {
+  const parts = content.split(/(@[\p{L}\p{N}_.-]+)/gu);
+  return parts.map((part, idx) => {
+    if (!part.startsWith("@") || part.length < 2) return part;
+    const isMe = doesMessageMentionUser(part, myName);
+    return (
+      <span
+        key={idx}
+        className={`rounded px-1 py-0.5 font-bold ${
+          isMe
+            ? "bg-amber-500/25 text-amber-300"
+            : "bg-[#0066FF]/20 text-[#60a5fa]"
+        }`}
+      >
+        {part}
+      </span>
+    );
+  });
+}
 
 function SpeakingBars({ active }: { active: boolean }) {
   if (!active) return null;
@@ -289,18 +330,29 @@ export function PulseWorkspace() {
   const [draft, setDraft] = useState("");
   const [sending, setSending] = useState(false);
 
-  // Jogos & Navegação Principal ("server" vs aba individual "games" estilo REDlauncher)
+  // Jogos & Navegação Principal ("server" | "games" | "home" para Amigos & DMs)
   const [games, setGames] = useState<GameShortcutDto[]>([]);
-  const [viewMode, setViewMode] = useState<"server" | "games">("server");
+  const [viewMode, setViewMode] = useState<"server" | "games" | "home">("server");
+  const [pendingFriendCount, setPendingFriendCount] = useState(0);
 
-  // Interatividade do Chat (Responder, Editar, Reações)
+  // Interatividade do Chat (Responder, Editar, Reações, Imagens, Menções, SSE, Digitando)
   const [replyingTo, setReplyingTo] = useState<MessageDto | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [editingContent, setEditingContent] = useState("");
+  const [draftImage, setDraftImage] = useState<string | null>(null);
+  const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [typingPeers, setTypingPeers] = useState<Record<string, string>>({});
+  const [sseLive, setSseLive] = useState(false);
+  const channelFileInputRef = useRef<HTMLInputElement | null>(null);
+  const lastTypingSentRef = useRef(0);
 
-  // Voz & Tela (Engine Híbrido LiveKit SFU + WebRTC P2P HD)
+  // Voz & Tela (Engine Híbrido LiveKit SFU + WebRTC P2P HD + Ping + Push-to-Talk)
   const roomRef = useRef<VoiceSessionController | null>(null);
   const [voiceEngineMode, setVoiceEngineMode] = useState<"sfu" | "p2p">("p2p");
+  const [voicePingMs, setVoicePingMs] = useState<number | null>(null);
+  const [voiceQuality, setVoiceQuality] =
+    useState<VoiceConnectionQuality>("unknown");
+  const [pttActive, setPttActive] = useState(false);
   const [activeVoiceChannelId, setActiveVoiceChannelId] = useState<
     string | null
   >(null);
@@ -664,16 +716,215 @@ export function PulseWorkspace() {
     setMessages(messagesCacheRef.current.get(channelId) ?? []);
   }, []);
 
+  // 4. Chat em tempo real via SSE (sem polling de 2s!) + indicador de "digitando..." + som de menção
   useEffect(() => {
-    if (!activeTextChannelId) return;
+    if (!activeTextChannelId) {
+      setSseLive(false);
+      return;
+    }
     const cached = messagesCacheRef.current.get(activeTextChannelId);
     if (cached) setMessages(cached);
     void loadMessages(activeTextChannelId);
-    const id = window.setInterval(() => {
-      void loadMessages(activeTextChannelId);
-    }, 2000);
-    return () => window.clearInterval(id);
-  }, [activeTextChannelId, loadMessages]);
+    setTypingPeers({});
+
+    const channelId = activeTextChannelId;
+    const typingTimeouts = new Map<string, number>();
+    const es = new EventSource(`/api/channels/${channelId}/stream`);
+
+    es.addEventListener("connected", () => {
+      if (activeTextChannelIdRef.current === channelId) setSseLive(true);
+    });
+
+    es.addEventListener("message", (ev) => {
+      if (activeTextChannelIdRef.current !== channelId) return;
+      try {
+        const msg = JSON.parse((ev as MessageEvent).data) as MessageDto;
+        setMessages((prev) => {
+          if (prev.some((m) => m.id === msg.id)) return prev;
+          const next = [...prev, msg];
+          messagesCacheRef.current.set(channelId, next);
+          return next;
+        });
+        if (user && msg.userId !== user.id) {
+          if (doesMessageMentionUser(msg.content, user.name)) {
+            playPulseSfx("mention", audioSettings.uiSounds);
+            toast(`${msg.authorName} mencionou você!`, "info");
+          } else {
+            playPulseSfx("message", audioSettings.uiSounds);
+          }
+        }
+      } catch {
+        // noop
+      }
+    });
+
+    es.addEventListener("edit", (ev) => {
+      if (activeTextChannelIdRef.current !== channelId) return;
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          id: string;
+          content: string;
+          editedAt: string;
+        };
+        setMessages((prev) => {
+          const next = prev.map((m) =>
+            m.id === payload.id
+              ? { ...m, content: payload.content, editedAt: payload.editedAt }
+              : m
+          );
+          messagesCacheRef.current.set(channelId, next);
+          return next;
+        });
+      } catch {
+        // noop
+      }
+    });
+
+    es.addEventListener("delete", (ev) => {
+      if (activeTextChannelIdRef.current !== channelId) return;
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as { id: string };
+        setMessages((prev) => {
+          const next = prev.filter((m) => m.id !== payload.id);
+          messagesCacheRef.current.set(channelId, next);
+          return next;
+        });
+      } catch {
+        // noop
+      }
+    });
+
+    es.addEventListener("typing", (ev) => {
+      if (activeTextChannelIdRef.current !== channelId) return;
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          userId: string;
+          name: string;
+        };
+        if (user && payload.userId === user.id) return;
+        setTypingPeers((prev) => ({ ...prev, [payload.userId]: payload.name }));
+        const prevTimer = typingTimeouts.get(payload.userId);
+        if (prevTimer) window.clearTimeout(prevTimer);
+        const t = window.setTimeout(() => {
+          setTypingPeers((prev) => {
+            const copy = { ...prev };
+            delete copy[payload.userId];
+            return copy;
+          });
+        }, 3200);
+        typingTimeouts.set(payload.userId, t);
+      } catch {
+        // noop
+      }
+    });
+
+    es.addEventListener("sync", () => {
+      if (activeTextChannelIdRef.current === channelId) {
+        void loadMessages(channelId);
+      }
+    });
+
+    es.onerror = () => {
+      setSseLive(false);
+    };
+
+    return () => {
+      es.close();
+      setSseLive(false);
+      for (const t of typingTimeouts.values()) window.clearTimeout(t);
+    };
+  }, [activeTextChannelId, loadMessages, user, audioSettings.uiSounds, toast]);
+
+  // Atalhos globais de Voz: Push-to-Talk + Alt+M (Mute) + Alt+D (Deafen)
+  useEffect(() => {
+    if (!activeVoiceChannelId) {
+      setPttActive(false);
+      return;
+    }
+
+    const isEditableTarget = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        el.isContentEditable
+      );
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isEditableTarget(e.target)) return;
+
+      if (e.altKey && e.code === "KeyM" && !e.repeat) {
+        e.preventDefault();
+        const next = !muted;
+        setMuted(next);
+        roomRef.current?.setMuted(next);
+        playPulseSfx(next ? "mute" : "unmute", audioSettings.uiSounds);
+        return;
+      }
+
+      if (e.altKey && e.code === "KeyD" && !e.repeat) {
+        e.preventDefault();
+        const next = !deafened;
+        setDeafened(next);
+        if (next) setMuted(true);
+        roomRef.current?.setDeafened(next);
+        playPulseSfx(next ? "deafen" : "undeafen", audioSettings.uiSounds);
+        return;
+      }
+
+      if (
+        audioSettings.inputMode === "push_to_talk" &&
+        e.code === audioSettings.pttKey &&
+        !e.repeat &&
+        !deafened
+      ) {
+        e.preventDefault();
+        setPttActive(true);
+        setMuted(false);
+        roomRef.current?.setMuted(false);
+        playPulseSfx("pttOn", audioSettings.uiSounds);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (
+        audioSettings.inputMode === "push_to_talk" &&
+        e.code === audioSettings.pttKey
+      ) {
+        setPttActive(false);
+        setMuted(true);
+        roomRef.current?.setMuted(true);
+        playPulseSfx("pttOff", audioSettings.uiSounds);
+      }
+    };
+
+    const onWindowBlur = () => {
+      if (audioSettings.inputMode === "push_to_talk") {
+        setPttActive(false);
+        setMuted(true);
+        roomRef.current?.setMuted(true);
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    window.addEventListener("blur", onWindowBlur);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+      window.removeEventListener("blur", onWindowBlur);
+    };
+  }, [
+    activeVoiceChannelId,
+    audioSettings.inputMode,
+    audioSettings.pttKey,
+    audioSettings.uiSounds,
+    muted,
+    deafened,
+  ]);
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -697,12 +948,16 @@ export function PulseWorkspace() {
     activeVoiceChannelIdRef.current = channelId;
 
     // Atualização otimista imediata (0ms)
+    const startMuted = audioSettings.inputMode === "push_to_talk";
     setActiveVoiceChannelId(channelId);
-    setMuted(false);
+    setMuted(startMuted);
     setDeafened(false);
     setLocalScreen(null);
     setRemotes([]);
     setSpeakingPeers({});
+    setVoicePingMs(null);
+    setVoiceQuality("unknown");
+    playPulseSfx("join", audioSettings.uiSounds);
     setVoiceParticipants((prev) => [
       ...prev.filter((p) => p.userId !== user.id),
       {
@@ -710,7 +965,7 @@ export function PulseWorkspace() {
         userId: user.id,
         name: user.name,
         avatarColor: user.avatarColor,
-        muted: false,
+        muted: startMuted,
         deafened: false,
         screenSharing: false,
         currentGame: user.currentGame,
@@ -768,6 +1023,15 @@ export function PulseWorkspace() {
         if (voiceOpIdRef.current !== opId) return;
         setSpeakingPeers((prev) => ({ ...prev, ...map }));
       },
+      onPingChange: (pingMs, quality) => {
+        if (voiceOpIdRef.current !== opId) return;
+        setVoicePingMs(pingMs);
+        setVoiceQuality(quality);
+      },
+      onPeerPresenceSound: (kind) => {
+        if (voiceOpIdRef.current !== opId) return;
+        playPulseSfx(kind, audioSettings.uiSounds);
+      },
     });
 
     // Checa de novo após pegar o token
@@ -798,6 +1062,10 @@ export function PulseWorkspace() {
     setLocalScreen(null);
     setRemotes([]);
     setSpeakingPeers({});
+    setVoicePingMs(null);
+    setVoiceQuality("unknown");
+    setPttActive(false);
+    playPulseSfx("leave", audioSettings.uiSounds);
     if (user) {
       setVoiceParticipants((prev) => prev.filter((p) => p.userId !== user.id));
     }
@@ -813,6 +1081,7 @@ export function PulseWorkspace() {
     const next = !muted;
     setMuted(next);
     roomRef.current?.setMuted(next);
+    playPulseSfx(next ? "mute" : "unmute", audioSettings.uiSounds);
   }
 
   function handleToggleDeafen() {
@@ -820,6 +1089,7 @@ export function PulseWorkspace() {
     setDeafened(next);
     if (next) setMuted(true);
     roomRef.current?.setDeafened(next);
+    playPulseSfx(next ? "deafen" : "undeafen", audioSettings.uiSounds);
   }
 
   async function handleStartScreenShareWithOpts(opts: ScreenShareOptions) {
@@ -848,11 +1118,32 @@ export function PulseWorkspace() {
     }
   }
 
-  // Enviar mensagem (otimista 0ms + suporte a resposta/quote)
+  async function handleAttachChannelImage(file: File) {
+    try {
+      const compressed = await compressImageFile(file);
+      setDraftImage(compressed);
+    } catch {
+      toast("Não foi possível anexar a imagem.", "error");
+    }
+  }
+
+  function notifyTyping() {
+    if (!activeTextChannelId) return;
+    const now = Date.now();
+    if (now - lastTypingSentRef.current < 2200) return;
+    lastTypingSentRef.current = now;
+    void fetch(`/api/channels/${activeTextChannelId}/typing`, {
+      method: "POST",
+    }).catch(() => undefined);
+  }
+
+  // Enviar mensagem (otimista 0ms + suporte a imagem/print + resposta/quote)
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
-    if (!user || !activeTextChannelId || !draft.trim() || sending) return;
+    if (!user || !activeTextChannelId || (!draft.trim() && !draftImage) || sending)
+      return;
     const text = draft.trim();
+    const img = draftImage;
     const replyTarget = replyingTo;
     const tempId = `temp-${Date.now()}`;
     const optimistic: MessageDto = {
@@ -863,6 +1154,7 @@ export function PulseWorkspace() {
       authorColor: user.avatarColor,
       authorGame: user.currentGame,
       content: text,
+      imageUrl: img,
       gameLaunchTitle: null,
       gameLaunchUri: null,
       replyToId: replyTarget?.id ?? null,
@@ -870,7 +1162,7 @@ export function PulseWorkspace() {
         ? {
             id: replyTarget.id,
             authorName: replyTarget.authorName,
-            content: replyTarget.content.slice(0, 120),
+            content: (replyTarget.content || "📷 Imagem").slice(0, 120),
           }
         : null,
       editedAt: null,
@@ -884,6 +1176,7 @@ export function PulseWorkspace() {
       return next;
     });
     setDraft("");
+    setDraftImage(null);
     setReplyingTo(null);
     setSending(true);
 
@@ -895,6 +1188,7 @@ export function PulseWorkspace() {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             content: text,
+            imageUrl: img,
             replyToId: replyTarget?.id ?? null,
           }),
         }
@@ -902,13 +1196,15 @@ export function PulseWorkspace() {
       if (res.ok) {
         const data = (await res.json()) as { message: MessageDto };
         setMessages((prev) => {
-          const next = prev.map((m) => (m.id === tempId ? data.message : m));
+          const dedup = prev.filter((m) => m.id !== data.message.id);
+          const next = dedup.map((m) => (m.id === tempId ? data.message : m));
           messagesCacheRef.current.set(activeTextChannelId, next);
           return next;
         });
       } else {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
         setDraft(text);
+        setDraftImage(img);
       }
     } finally {
       setSending(false);
@@ -1416,6 +1712,27 @@ export function PulseWorkspace() {
           <button
             type="button"
             onClick={() => {
+              setViewMode("home");
+              setMobileMenuOpen(false);
+            }}
+            title="Amigos & Mensagens Diretas (DMs)"
+            aria-label="Abrir Amigos e Mensagens Diretas"
+            className={`relative flex h-11 w-11 items-center justify-center rounded-2xl transition-all cursor-pointer ${
+              viewMode === "home"
+                ? "bg-[#0066FF] text-white ring-2 ring-[#0066FF] ring-offset-2 ring-offset-[var(--surface-rail)] shadow-[0_8px_20px_-4px_rgba(0,102,255,0.65)]"
+                : "bg-[var(--surface-card)] text-[var(--accent-text)] border border-[var(--border-subtle)] hover:border-[#0066FF]"
+            }`}
+          >
+            <MessageSquare className="h-5 w-5" />
+            {pendingFriendCount > 0 ? (
+              <span className="absolute -top-1 -right-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[#F83A3A] px-1 font-mono-data text-[9px] font-extrabold text-white">
+                {pendingFriendCount}
+              </span>
+            ) : null}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
               setViewMode("games");
               setMobileMenuOpen(false);
             }}
@@ -1489,8 +1806,15 @@ export function PulseWorkspace() {
         </div>
       </aside>
 
-      {/* 2. Conteúdo Principal: Aba Individual de Jogos (REDlauncher) OU Servidor */}
-      {viewMode === "games" ? (
+      {/* 2. Conteúdo Principal: Amigos & DMs | Aba de Jogos (REDlauncher) | Servidor */}
+      {viewMode === "home" ? (
+        <FriendsDmView
+          user={user}
+          uiSounds={audioSettings.uiSounds}
+          onOpenLightbox={(url) => setLightboxImage(url)}
+          onPendingCountChange={setPendingFriendCount}
+        />
+      ) : viewMode === "games" ? (
         <GameHubView
           user={user}
           games={games}
@@ -1886,9 +2210,39 @@ export function PulseWorkspace() {
                     }
                   />
                 </div>
-                <p className="truncate text-xs font-bold text-[var(--text-primary)]">
-                  {activeVoiceChannel.name}
-                </p>
+                <div className="flex items-center gap-2">
+                  <p className="truncate text-xs font-bold text-[var(--text-primary)]">
+                    {activeVoiceChannel.name}
+                  </p>
+                  {voicePingMs !== null ? (
+                    <span
+                      title={`Latência da chamada (${voiceEngineMode.toUpperCase()})`}
+                      className={`inline-flex shrink-0 items-center gap-0.5 font-mono-data text-[10px] font-bold ${
+                        voiceQuality === "poor"
+                          ? "text-[#F83A3A]"
+                          : voiceQuality === "good"
+                            ? "text-amber-400"
+                            : "text-[#22C55E]"
+                      }`}
+                    >
+                      <Signal className="h-3 w-3" />
+                      {voicePingMs}ms
+                    </span>
+                  ) : null}
+                </div>
+                {audioSettings.inputMode === "push_to_talk" ? (
+                  <p
+                    className={`mt-0.5 font-mono-data text-[10px] font-bold ${
+                      pttActive
+                        ? "text-[#22C55E]"
+                        : "text-[var(--text-muted)]"
+                    }`}
+                  >
+                    {pttActive
+                      ? `PTT ATIVO (${formatKeyCode(audioSettings.pttKey)})`
+                      : `Segure ${formatKeyCode(audioSettings.pttKey)} p/ falar`}
+                  </p>
+                ) : null}
               </div>
               <button
                 type="button"
@@ -2139,6 +2493,10 @@ export function PulseWorkspace() {
                   <div
                     className={`group relative -mx-2 flex items-start gap-3 rounded-2xl px-2.5 transition-colors hover:bg-[var(--surface-subtle)]/75 ${
                       isGrouped ? "py-0.5" : "mt-2 py-1.5"
+                    } ${
+                      doesMessageMentionUser(m.content, user.name)
+                        ? "border-l-2 border-amber-400 bg-amber-500/10"
+                        : ""
                     }`}
                   >
                   {/* Barra de Ações Rápidas no Hover (estilo Discord) */}
@@ -2282,9 +2640,26 @@ export function PulseWorkspace() {
                         </button>
                       </form>
                     ) : (
-                      <p className="mt-0.5 text-sm leading-relaxed text-[var(--text-secondary)] break-words">
-                        {m.content}
-                      </p>
+                      <>
+                        {m.content ? (
+                          <p className="mt-0.5 text-sm leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap break-words">
+                            {renderMessageWithMentions(m.content, user.name)}
+                          </p>
+                        ) : null}
+                        {m.imageUrl ? (
+                          <button
+                            type="button"
+                            onClick={() => setLightboxImage(m.imageUrl!)}
+                            className="mt-2 block overflow-hidden rounded-xl border border-[var(--border-subtle)] cursor-pointer"
+                          >
+                            <img
+                              src={m.imageUrl}
+                              alt="Imagem anexada"
+                              className="max-h-80 max-w-full object-contain"
+                            />
+                          </button>
+                        ) : null}
+                      </>
                     )}
 
                     {/* Card Interativo de Convite de Jogo */}
@@ -2375,21 +2750,156 @@ export function PulseWorkspace() {
           </div>
         ) : null}
 
-        {/* Barra de Envio de Mensagem */}
+        {/* Indicador de "digitando..." + status SSE tempo real */}
+        {Object.keys(typingPeers).length > 0 ? (
+          <div className="flex items-center gap-2 border-t border-[var(--border-subtle)]/60 bg-[var(--surface-header)] px-4 py-1 text-[11px] font-semibold text-[var(--text-muted)]">
+            <span className="inline-flex gap-0.5">
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#0066FF]" />
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#0066FF] [animation-delay:100ms]" />
+              <span className="h-1.5 w-1.5 animate-bounce rounded-full bg-[#0066FF] [animation-delay:200ms]" />
+            </span>
+            <span>
+              {Object.values(typingPeers).join(", ")}{" "}
+              {Object.keys(typingPeers).length > 1
+                ? "estão digitando..."
+                : "está digitando..."}
+            </span>
+          </div>
+        ) : null}
+
+        {/* Preview de Imagem / Print anexada */}
+        {draftImage ? (
+          <div className="flex items-center gap-3 border-t border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-4 py-2">
+            <img
+              src={draftImage}
+              alt="Preview"
+              className="h-14 w-20 rounded-xl border border-[var(--border-subtle)] object-cover"
+            />
+            <span className="flex-1 text-xs font-semibold text-[var(--text-secondary)]">
+              Print/imagem pronto para envio
+            </span>
+            <button
+              type="button"
+              onClick={() => setDraftImage(null)}
+              aria-label="Remover imagem"
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-muted)] hover:text-[#F83A3A] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        ) : null}
+
+        {/* Autocomplete de @menções */}
+        {(() => {
+          const match = draft.match(/(?:^|\s)@([\p{L}\p{N}_.-]*)$/u);
+          if (!match) return null;
+          const q = match[1].toLowerCase();
+          const candidates = [
+            { id: "everyone", name: "everyone", color: "#F59E0B" },
+            ...members.map((mem) => ({
+              id: mem.id,
+              name: mem.name,
+              color: mem.avatarColor,
+            })),
+          ]
+            .filter((c) => c.name.toLowerCase().includes(q))
+            .slice(0, 5);
+          if (candidates.length === 0) return null;
+          return (
+            <div className="border-t border-[var(--border-subtle)] bg-[var(--surface-card)] px-3 py-2">
+              <p className="mb-1 px-1 text-[10px] font-bold tracking-wider text-[var(--text-muted)] uppercase">
+                Mencionar membro
+              </p>
+              <div className="flex flex-wrap gap-1.5">
+                {candidates.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => {
+                      const handle = c.name.split(/\s+/)[0];
+                      setDraft((prev) =>
+                        prev.replace(
+                          /(^|\s)@[\p{L}\p{N}_.-]*$/u,
+                          `$1@${handle} `
+                        )
+                      );
+                    }}
+                    className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-2.5 py-1 text-xs font-bold text-[var(--text-primary)] hover:border-[#0066FF] cursor-pointer"
+                  >
+                    <span
+                      className="h-2 w-2 rounded-full"
+                      style={{ backgroundColor: c.color }}
+                    />
+                    @{c.name}
+                  </button>
+                ))}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* Barra de Envio de Mensagem (com Ctrl+V print, anexo e SSE) */}
         <form
           onSubmit={handleSendMessage}
           className="flex items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--surface-header)] px-4 py-3"
         >
           <input
+            ref={channelFileInputRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) void handleAttachChannelImage(file);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => channelFileInputRef.current?.click()}
+            title="Anexar imagem ou colar print (Ctrl+V)"
+            aria-label="Anexar imagem"
+            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text-secondary)] transition hover:border-[#0066FF] hover:text-[var(--text-primary)] cursor-pointer"
+          >
+            <ImagePlus className="h-4 w-4" />
+          </button>
+          <input
             type="text"
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
-            placeholder={`Conversar em #${activeTextChannel?.name ?? "geral"}...`}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              notifyTyping();
+            }}
+            onPaste={(e) => {
+              const items = e.clipboardData?.items;
+              if (!items) return;
+              for (const item of Array.from(items)) {
+                if (item.type.startsWith("image/")) {
+                  const file = item.getAsFile();
+                  if (file) {
+                    e.preventDefault();
+                    void handleAttachChannelImage(file);
+                    break;
+                  }
+                }
+              }
+            }}
+            placeholder={`Conversar em #${activeTextChannel?.name ?? "geral"}... (@mencionar · Ctrl+V print)`}
             className="h-11 flex-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-4 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[#0066FF] focus:outline-none"
+          />
+          <span
+            title={
+              sseLive
+                ? "Chat conectado em tempo real (SSE)"
+                : "Reconectando stream em tempo real..."
+            }
+            className={`hidden h-2 w-2 shrink-0 rounded-full sm:inline-block ${
+              sseLive ? "bg-[#22C55E]" : "bg-zinc-500"
+            }`}
           />
           <button
             type="submit"
-            disabled={!draft.trim() || sending}
+            disabled={(!draft.trim() && !draftImage) || sending}
             aria-label="Enviar mensagem"
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0066FF] text-white shadow-[0_6px_16px_-4px_rgba(0,102,255,0.55)] transition hover:bg-[#1a75ff] disabled:opacity-40 cursor-pointer"
           >
@@ -3036,6 +3546,31 @@ export function PulseWorkspace() {
         importingSteam={importingSteam}
         onDisconnectSteam={handleDisconnectSteam}
       />
+
+      {/* Lightbox de Imagem / Print em tela cheia */}
+      {lightboxImage ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setLightboxImage(null)}
+        >
+          <button
+            type="button"
+            onClick={() => setLightboxImage(null)}
+            aria-label="Fechar imagem"
+            className="fixed top-4 right-4 flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 cursor-pointer"
+          >
+            <X className="h-5 w-5" />
+          </button>
+          <img
+            src={lightboxImage}
+            alt="Imagem ampliada"
+            onClick={(e) => e.stopPropagation()}
+            className="max-h-[90dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
+          />
+        </div>
+      ) : null}
     </div>
   );
 }
