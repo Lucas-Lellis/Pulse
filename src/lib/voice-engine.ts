@@ -3,7 +3,6 @@
 import {
   Room,
   RoomEvent,
-  ScreenSharePresets,
   Track,
   type RemoteParticipant,
   type RemoteTrack,
@@ -64,7 +63,8 @@ class PulseLiveKitRoom implements VoiceSessionController {
   async join(): Promise<void> {
     const cfg = this.opts.audioSettings;
     const room = new Room({
-      adaptiveStream: true,
+      // Desativa adaptiveStream para o LiveKit nunca rebaixar 60 FPS para 30 FPS em janelas menores
+      adaptiveStream: false,
       dynacast: true,
       audioCaptureDefaults: {
         echoCancellation: cfg?.echoCancellation ?? true,
@@ -76,7 +76,11 @@ class PulseLiveKitRoom implements VoiceSessionController {
         dtx: true,
         red: true,
         audioPreset: { maxBitrate: 64_000 },
-        screenShareSimulcastLayers: [ScreenSharePresets.h720fps30],
+        // H264 usa aceleração de hardware (NVENC/QuickSync/AMF) -> 60 FPS cravados com menos CPU
+        videoCodec: "h264",
+        // Sem simulcast 30fps extra: economiza ~40% da franquia grátis e garante entrega em 60 FPS reais
+        simulcast: false,
+        screenShareSimulcastLayers: [],
       },
     });
 
@@ -177,14 +181,15 @@ class PulseLiveKitRoom implements VoiceSessionController {
     if (!this.room) return false;
     const width = opts.resolution === "1080p" ? 1920 : 1280;
     const height = opts.resolution === "1080p" ? 1080 : 720;
+    // Bitrates calibrados para 60 FPS cravados + economia do plano grátis (50 GB/mês)
     const maxBitrate =
       opts.resolution === "1080p"
         ? opts.fps === 60
-          ? 6_500_000
-          : 4_200_000
+          ? 4_500_000
+          : 3_000_000
         : opts.fps === 60
-        ? 3_800_000
-        : 2_400_000;
+        ? 2_800_000
+        : 1_800_000;
 
     try {
       const pub = await this.room.localParticipant.setScreenShareEnabled(
@@ -195,14 +200,26 @@ class PulseLiveKitRoom implements VoiceSessionController {
           contentHint: opts.fps === 60 ? "motion" : "detail",
         },
         {
-          videoEncoding: { maxBitrate, maxFramerate: opts.fps },
+          videoCodec: "h264",
+          simulcast: false,
+          degradationPreference:
+            opts.fps === 60 ? "maintain-framerate" : "maintain-resolution",
+          screenShareEncoding: {
+            maxBitrate,
+            maxFramerate: opts.fps,
+            priority: "high",
+          },
         }
       );
       if (pub?.track?.mediaStreamTrack) {
-        const stream = new MediaStream([pub.track.mediaStreamTrack]);
+        const mediaTrack = pub.track.mediaStreamTrack;
+        if ("contentHint" in mediaTrack) {
+          mediaTrack.contentHint = opts.fps === 60 ? "motion" : "detail";
+        }
+        const stream = new MediaStream([mediaTrack]);
         this.screenSharing = true;
         this.opts.onLocalScreenChange(stream);
-        pub.track.mediaStreamTrack.addEventListener("ended", () => {
+        mediaTrack.addEventListener("ended", () => {
           void this.stopScreenShare();
         });
         await this.sendHeartbeat();

@@ -24,11 +24,11 @@ export function ScreenShareModal({
   const bitrateLabel =
     resolution === "1080p"
       ? fps === 60
-        ? "6.5 Mbps · Máxima fluidez para jogos"
-        : "4.2 Mbps · Full HD nítido e econômico"
+        ? "4.5 Mbps · H264 Hardware · 60 FPS cravados"
+        : "3.0 Mbps · Full HD nítido e econômico"
       : fps === 60
-      ? "3.8 Mbps · HD fluido para conexões médias"
-      : "2.4 Mbps · Ultra leve";
+      ? "2.8 Mbps · H264 60 FPS super fluido e econômico"
+      : "1.8 Mbps · Ultra leve";
 
   return (
     <div
