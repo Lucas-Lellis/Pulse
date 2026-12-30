@@ -3,13 +3,19 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Check,
+  Download,
+  ExternalLink,
+  Gamepad2,
   Headphones,
+  Link2,
+  Loader2,
   LogOut,
   Mic,
   Moon,
   Palette,
   RefreshCw,
   Sun,
+  Unlink,
   User,
   Volume2,
   X,
@@ -27,6 +33,9 @@ interface UserSettingsModalProps {
   theme: "dark" | "light";
   onToggleTheme: () => void;
   onLogout: () => void;
+  onImportSteam: () => Promise<void>;
+  importingSteam: boolean;
+  onDisconnectSteam: () => Promise<void>;
 }
 
 type SettingsTab = "profile" | "voice" | "appearance";
@@ -51,6 +60,9 @@ export function UserSettingsModal({
   theme,
   onToggleTheme,
   onLogout,
+  onImportSteam,
+  importingSteam,
+  onDisconnectSteam,
 }: UserSettingsModalProps) {
   const [tab, setTab] = useState<SettingsTab>("profile");
   const [name, setName] = useState(user.name);
@@ -348,6 +360,99 @@ export function UserSettingsModal({
                     "Salvar perfil"
                   )}
                 </button>
+
+                {/* Integração Oficial Steam OpenID */}
+                <div className="space-y-3 border-t border-[var(--border-subtle)] pt-5">
+                  <div className="flex items-center gap-2">
+                    <Gamepad2 className="h-4 w-4 text-[var(--accent-text)]" />
+                    <h3 className="text-xs font-extrabold tracking-wider text-[var(--text-muted)] uppercase">
+                      Integração Steam
+                    </h3>
+                  </div>
+
+                  {user.steamId ? (
+                    <div className="space-y-3 rounded-2xl border border-[var(--status-success-border)] bg-[var(--status-success-soft)] p-4">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="flex items-center gap-3 min-w-0">
+                          {user.steamAvatarUrl ? (
+                            <img
+                              src={user.steamAvatarUrl}
+                              alt={user.steamPersona ?? "Steam"}
+                              className="h-10 w-10 shrink-0 rounded-xl border border-white/15 object-cover"
+                            />
+                          ) : (
+                            <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[#1b2838] text-xs font-extrabold text-white">
+                              ST
+                            </span>
+                          )}
+                          <div className="min-w-0">
+                            <p className="truncate text-sm font-bold text-[var(--text-primary)]">
+                              {user.steamPersona ?? "Conta Steam"}
+                            </p>
+                            <p className="font-mono-data text-[10px] text-[var(--status-success-text)]">
+                              Steam conectado · ID {user.steamId}
+                            </p>
+                          </div>
+                        </div>
+                        {user.steamProfileUrl ? (
+                          <a
+                            href={user.steamProfileUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            title="Abrir perfil na Steam"
+                            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                          >
+                            <ExternalLink className="h-3.5 w-3.5" />
+                          </a>
+                        ) : null}
+                      </div>
+
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={importingSteam}
+                          onClick={() => void onImportSteam()}
+                          className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-full bg-[#0066FF] px-4 text-xs font-bold text-white hover:bg-[#1a75ff] disabled:opacity-50 cursor-pointer"
+                        >
+                          {importingSteam ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          {importingSteam
+                            ? "Importando jogos..."
+                            : "Importar biblioteca Steam"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void onDisconnectSteam()}
+                          className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--status-danger-border)] bg-[var(--surface-card)] px-3.5 text-xs font-bold text-[var(--status-danger-text)] hover:bg-[#F83A3A] hover:text-white cursor-pointer"
+                        >
+                          <Unlink className="h-3.5 w-3.5" />
+                          Desconectar
+                        </button>
+                      </div>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-4 sm:flex-row sm:items-center sm:justify-between">
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[var(--text-primary)]">
+                          Vincule sua conta Steam (OpenID oficial)
+                        </p>
+                        <p className="mt-0.5 text-[11px] text-[var(--text-muted)]">
+                          Importe sua biblioteca com 1 clique e sincronize horas jogadas.
+                        </p>
+                      </div>
+                      <a
+                        href="/api/steam/connect"
+                        className="inline-flex h-9 shrink-0 items-center justify-center gap-1.5 rounded-full bg-[#1b2838] px-4 text-xs font-extrabold text-white transition hover:bg-[#2a475e]"
+                      >
+                        <Link2 className="h-3.5 w-3.5" />
+                        Conectar Steam
+                      </a>
+                    </div>
+                  )}
+                </div>
               </form>
             ) : tab === "voice" ? (
               <div className="space-y-5">

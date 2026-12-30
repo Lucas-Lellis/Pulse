@@ -45,6 +45,7 @@ function mapGameRow(r: Record<string, unknown>): GameShortcutDto {
     coverUrl: (r.cover_url as string | null) ?? defaultCover,
     notes: (r.notes as string | null) ?? "",
     lastPlayedAt: r.last_played_at ? String(r.last_played_at) : null,
+    playtimeMinutes: Number(r.playtime_minutes ?? 0),
   };
 }
 
@@ -56,10 +57,10 @@ export async function GET() {
 
   const sql = getSql();
   const rows = await sql`
-    SELECT id, title, platform, launch_uri, accent_color, steam_app_id, hero_url, cover_url, notes, last_played_at
+    SELECT id, title, platform, launch_uri, accent_color, steam_app_id, hero_url, cover_url, notes, last_played_at, playtime_minutes
     FROM pulse_game_shortcuts
     WHERE user_id = ${user.id}::uuid
-    ORDER BY last_played_at DESC NULLS LAST, created_at ASC
+    ORDER BY last_played_at DESC NULLS LAST, playtime_minutes DESC, created_at ASC
   `;
 
   return NextResponse.json(

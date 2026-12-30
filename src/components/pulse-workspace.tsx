@@ -377,8 +377,9 @@ export function PulseWorkspace() {
   );
   const [selectedPersonId, setSelectedPersonId] = useState<string | null>(null);
 
-  // Menu de Configurações do Usuário (Perfil, Voz & Áudio, Aparência)
+  // Menu de Configurações do Usuário (Perfil, Voz & Áudio, Aparência) + Steam
   const [userSettingsOpen, setUserSettingsOpen] = useState(false);
+  const [importingSteam, setImportingSteam] = useState(false);
   const [audioSettings, setAudioSettings] = useState<PulseAudioSettings>(
     DEFAULT_AUDIO_SETTINGS
   );
@@ -386,6 +387,90 @@ export function PulseWorkspace() {
   useEffect(() => {
     setAudioSettings(loadAudioSettings());
   }, []);
+
+  // Feedback pós-callback do Steam OpenID (?steam=connected)
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const url = new URL(window.location.href);
+    const status = url.searchParams.get("steam");
+    if (!status) return;
+    url.searchParams.delete("steam");
+    window.history.replaceState({}, "", url.pathname + url.search);
+
+    if (status === "connected") {
+      toast("Conta Steam conectada com sucesso!", "success");
+      setViewMode("games");
+      fetch("/api/auth/me", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((d: { user?: typeof user } | null) => {
+          if (d?.user) setUser(d.user);
+        })
+        .catch(() => undefined);
+    } else if (status === "cancelled") {
+      toast("Conexão com a Steam cancelada.", "info");
+    } else if (status === "invalid" || status === "error") {
+      toast("Não foi possível validar o login da Steam. Tente novamente.", "error");
+    }
+  }, [setUser, toast]);
+
+  // Sincroniza "Jogando agora" automaticamente pela Steam (quando STEAM_API_KEY está ativa)
+  useEffect(() => {
+    if (!user?.steamId) return;
+    const syncPresence = async () => {
+      try {
+        const res = await fetch("/api/steam/presence", { cache: "no-store" });
+        if (!res.ok) return;
+        const data = (await res.json()) as {
+          synced?: boolean;
+          currentGame?: string | null;
+        };
+        if (data.synced && data.currentGame !== user.currentGame) {
+          setUser({ ...user, currentGame: data.currentGame ?? null });
+        }
+      } catch {
+        // noop
+      }
+    };
+    void syncPresence();
+    const id = window.setInterval(() => void syncPresence(), 45_000);
+    return () => window.clearInterval(id);
+  }, [user, setUser]);
+
+  async function handleImportSteamGames() {
+    if (importingSteam) return;
+    setImportingSteam(true);
+    try {
+      const res = await fetch("/api/steam/import", { method: "POST" });
+      const data = (await res.json()) as {
+        importedCount?: number;
+        totalSteamGames?: number;
+        games?: GameShortcutDto[];
+        detail?: string;
+      };
+      if (!res.ok) {
+        toast(data.detail || "Não foi possível importar da Steam.", "error");
+        return;
+      }
+      if (data.games) setGames(data.games);
+      toast(
+        data.importedCount && data.importedCount > 0
+          ? `${data.importedCount} jogos importados da sua Steam!`
+          : `Biblioteca sincronizada (${data.totalSteamGames ?? 0} jogos na Steam)!`,
+        "success"
+      );
+    } finally {
+      setImportingSteam(false);
+    }
+  }
+
+  async function handleDisconnectSteam() {
+    const res = await fetch("/api/steam/connect", { method: "DELETE" });
+    if (res.ok) {
+      const data = (await res.json()) as { user?: typeof user };
+      if (data.user) setUser(data.user);
+      toast("Conta Steam desconectada.", "info");
+    }
+  }
 
   function handleUpdateAudioSettings(next: PulseAudioSettings) {
     setAudioSettings(next);
@@ -1407,6 +1492,7 @@ export function PulseWorkspace() {
       {/* 2. Conteúdo Principal: Aba Individual de Jogos (REDlauncher) OU Servidor */}
       {viewMode === "games" ? (
         <GameHubView
+          user={user}
           games={games}
           onGamesChange={setGames}
           onLaunchGame={(g) => void handleLaunchGame(g)}
@@ -1420,6 +1506,8 @@ export function PulseWorkspace() {
           members={members}
           onBackToServer={() => setViewMode("server")}
           hasServers={servers.length > 0}
+          onImportSteam={handleImportSteamGames}
+          importingSteam={importingSteam}
         />
       ) : !activeServer ? (
         /* Tela inicial limpa quando o usuário ainda não está em nenhum servidor */
@@ -2944,6 +3032,9 @@ export function PulseWorkspace() {
         theme={theme}
         onToggleTheme={toggleTheme}
         onLogout={() => void handleLogout()}
+        onImportSteam={handleImportSteamGames}
+        importingSteam={importingSteam}
+        onDisconnectSteam={handleDisconnectSteam}
       />
     </div>
   );

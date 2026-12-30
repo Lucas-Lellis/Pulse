@@ -56,7 +56,7 @@ export async function PATCH(req: Request) {
           current_game = ${nextGame},
           last_seen_at = now()
       WHERE id = ${user.id}::uuid
-      RETURNING id, name, email, avatar_color, current_game
+      RETURNING id, name, email, avatar_color, current_game, steam_id, steam_persona, steam_avatar_url, steam_profile_url
     `;
 
     return NextResponse.json(
@@ -67,6 +67,10 @@ export async function PATCH(req: Request) {
           email: updated.email as string,
           avatarColor: updated.avatar_color as string,
           currentGame: (updated.current_game as string | null) ?? null,
+          steamId: (updated.steam_id as string | null) ?? null,
+          steamPersona: (updated.steam_persona as string | null) ?? null,
+          steamAvatarUrl: (updated.steam_avatar_url as string | null) ?? null,
+          steamProfileUrl: (updated.steam_profile_url as string | null) ?? null,
         },
       },
       { status: 200 }

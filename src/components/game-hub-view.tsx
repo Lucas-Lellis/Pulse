@@ -4,8 +4,10 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Check,
   Clock,
+  Download,
   ExternalLink,
   Gamepad2,
+  Link2,
   Loader2,
   Play,
   Plus,
@@ -22,10 +24,12 @@ import type {
   GamePlatform,
   GameShortcutDto,
   MemberDto,
+  PulseUser,
   SteamSearchResult,
 } from "@/lib/types";
 
 interface GameHubViewProps {
+  user: PulseUser;
   games: GameShortcutDto[];
   onGamesChange: (games: GameShortcutDto[]) => void;
   onLaunchGame: (game: GameShortcutDto) => void;
@@ -36,6 +40,8 @@ interface GameHubViewProps {
   members: MemberDto[];
   onBackToServer: () => void;
   hasServers: boolean;
+  onImportSteam: () => Promise<void>;
+  importingSteam: boolean;
 }
 
 const PLATFORMS: Array<{ id: GamePlatform; label: string; hint: string }> = [
@@ -64,6 +70,7 @@ function formatLastPlayed(iso?: string | null): string {
 }
 
 export function GameHubView({
+  user,
   games,
   onGamesChange,
   onLaunchGame,
@@ -74,6 +81,8 @@ export function GameHubView({
   members,
   onBackToServer,
   hasServers,
+  onImportSteam,
+  importingSteam,
 }: GameHubViewProps) {
   const [selectedId, setSelectedId] = useState<string | null>(
     () => games[0]?.id ?? null
@@ -418,8 +427,37 @@ export function GameHubView({
 
             {/* Conteúdo do Hub */}
             <div className="relative z-10 flex flex-1 flex-col justify-between gap-8 p-6 sm:p-10 lg:p-12">
+              {/* Barra superior discreta da Steam */}
+              <div className="flex items-center justify-end gap-2">
+                {user.steamId ? (
+                  <button
+                    type="button"
+                    disabled={importingSteam}
+                    onClick={() => void onImportSteam()}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-black/55 px-4 text-xs font-bold text-white transition hover:border-[#0066FF] hover:bg-[#0066FF]/20 disabled:opacity-50 cursor-pointer"
+                  >
+                    {importingSteam ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-[#4d94ff]" />
+                    ) : (
+                      <Download className="h-3.5 w-3.5 text-[#4d94ff]" />
+                    )}
+                    {importingSteam
+                      ? "Sincronizando Steam..."
+                      : `Sincronizar Steam (${user.steamPersona ?? "Conectado"})`}
+                  </button>
+                ) : (
+                  <a
+                    href="/api/steam/connect"
+                    className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-[#1b2838]/90 px-4 text-xs font-bold text-white transition hover:border-[#0066FF] hover:bg-[#2a475e]"
+                  >
+                    <Link2 className="h-3.5 w-3.5 text-[#66c0f4]" />
+                    Conectar Steam
+                  </a>
+                )}
+              </div>
+
               {/* Cabeçalho + Título + CTA Jogar */}
-              <div className="max-w-2xl space-y-4 pt-4 sm:pt-8">
+              <div className="max-w-2xl space-y-4">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="rounded-full border border-white/15 bg-black/50 px-3 py-1 font-mono-data text-[10px] font-extrabold tracking-wider text-white/85 uppercase">
                     {selectedGame.platform}
@@ -549,6 +587,21 @@ export function GameHubView({
                         {formatLastPlayed(selectedGame.lastPlayedAt)}
                       </p>
                     </div>
+                    {selectedGame.playtimeMinutes &&
+                    selectedGame.playtimeMinutes > 0 ? (
+                      <div>
+                        <p className="text-xs text-white/55">
+                          Tempo jogado na Steam
+                        </p>
+                        <p className="mt-0.5 font-mono-data text-sm font-extrabold text-[#66c0f4]">
+                          {(selectedGame.playtimeMinutes / 60).toLocaleString(
+                            "pt-BR",
+                            { maximumFractionDigits: 1 }
+                          )}{" "}
+                          h
+                        </p>
+                      </div>
+                    ) : null}
                     <div>
                       <p className="text-xs text-white/55">Comando de abertura</p>
                       <p className="mt-0.5 truncate font-mono-data text-[11px] text-white/80">
@@ -687,18 +740,44 @@ export function GameHubView({
             <p className="mt-2 max-w-md text-sm text-white/60">
               Busque qualquer jogo da Steam pelo nome para puxar a capa HD automaticamente, ou adicione jogos da Epic, GOG, Riot e Xbox.
             </p>
-            <button
-              type="button"
-              onClick={() => {
-                setAddTab("steam");
-                setFormError("");
-                setAddModalOpen(true);
-              }}
-              className="mt-6 inline-flex h-12 items-center gap-2 rounded-full bg-[#0066FF] px-7 text-sm font-extrabold text-white shadow-[0_10px_24px_-6px_rgba(0,102,255,0.7)] transition hover:bg-[#1a75ff] cursor-pointer"
-            >
-              <Plus className="h-4 w-4" />
-              Adicionar meu primeiro jogo
-            </button>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setAddTab("steam");
+                  setFormError("");
+                  setAddModalOpen(true);
+                }}
+                className="inline-flex h-12 items-center gap-2 rounded-full bg-[#0066FF] px-7 text-sm font-extrabold text-white shadow-[0_10px_24px_-6px_rgba(0,102,255,0.7)] transition hover:bg-[#1a75ff] cursor-pointer"
+              >
+                <Plus className="h-4 w-4" />
+                Adicionar meu primeiro jogo
+              </button>
+
+              {user.steamId ? (
+                <button
+                  type="button"
+                  disabled={importingSteam}
+                  onClick={() => void onImportSteam()}
+                  className="inline-flex h-12 items-center gap-2 rounded-full border border-white/20 bg-[#1b2838] px-6 text-sm font-bold text-white transition hover:bg-[#2a475e] disabled:opacity-50 cursor-pointer"
+                >
+                  {importingSteam ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Download className="h-4 w-4 text-[#66c0f4]" />
+                  )}
+                  {importingSteam ? "Importando..." : "Importar da Steam"}
+                </button>
+              ) : (
+                <a
+                  href="/api/steam/connect"
+                  className="inline-flex h-12 items-center gap-2 rounded-full border border-white/20 bg-[#1b2838] px-6 text-sm font-bold text-white transition hover:bg-[#2a475e]"
+                >
+                  <Link2 className="h-4 w-4 text-[#66c0f4]" />
+                  Conectar Steam
+                </a>
+              )}
+            </div>
           </div>
         )}
       </div>

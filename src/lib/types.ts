@@ -14,6 +14,10 @@ export interface PulseUser {
   email: string;
   avatarColor: string;
   currentGame: string | null;
+  steamId?: string | null;
+  steamPersona?: string | null;
+  steamAvatarUrl?: string | null;
+  steamProfileUrl?: string | null;
 }
 
 export interface ServerDto {
@@ -95,6 +99,7 @@ export interface GameShortcutDto {
   coverUrl?: string | null;
   notes?: string;
   lastPlayedAt?: string | null;
+  playtimeMinutes?: number;
 }
 
 export interface SteamSearchResult {
