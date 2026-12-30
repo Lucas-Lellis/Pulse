@@ -179,3 +179,14 @@ export function playSoundboardClip(
       break;
   }
 }
+
+export function playAudioDataUrl(dataUrl: string, enabled = true): void {
+  if (!enabled || typeof window === "undefined") return;
+  try {
+    const audio = new Audio(dataUrl);
+    audio.volume = 0.7;
+    void audio.play().catch(() => undefined);
+  } catch {
+    // noop
+  }
+}

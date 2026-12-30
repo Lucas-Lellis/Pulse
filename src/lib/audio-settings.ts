@@ -10,6 +10,7 @@ export interface PulseAudioSettings {
   uiSounds: boolean;
   inputMode: VoiceInputMode;
   pttKey: string; // KeyboardEvent.code ex: "KeyV", "Space", "CapsLock"
+  noiseGateThreshold: number; // 0..80 (0 = desativado)
 }
 
 export const DEFAULT_AUDIO_SETTINGS: PulseAudioSettings = {
@@ -22,6 +23,7 @@ export const DEFAULT_AUDIO_SETTINGS: PulseAudioSettings = {
   uiSounds: true,
   inputMode: "voice_activity",
   pttKey: "KeyV",
+  noiseGateThreshold: 0,
 };
 
 export function formatKeyCode(code: string): string {
@@ -73,6 +75,11 @@ export function loadAudioSettings(): PulseAudioSettings {
         typeof parsed.pttKey === "string" && parsed.pttKey.trim()
           ? parsed.pttKey
           : "KeyV",
+      noiseGateThreshold:
+        typeof parsed.noiseGateThreshold === "number" &&
+        Number.isFinite(parsed.noiseGateThreshold)
+          ? Math.max(0, Math.min(80, Math.round(parsed.noiseGateThreshold)))
+          : 0,
     };
   } catch {
     return DEFAULT_AUDIO_SETTINGS;

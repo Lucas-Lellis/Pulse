@@ -3,7 +3,14 @@ import { isSafeLaunchUri } from "@/lib/games-presets";
 import { getSessionUser } from "@/lib/server/auth";
 import { getSql } from "@/lib/server/db";
 import { isValidImageUrl, publishTopic } from "@/lib/server/realtime";
-import type { MessageReactionDto } from "@/lib/types";
+import type { MessageReactionDto, PollDto } from "@/lib/types";
+
+function isValidAttachmentUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > 2_200_000) return false;
+  return /^data:[a-z0-9.+/-]+;base64,[A-Za-z0-9+/=]+$/i.test(trimmed);
+}
 
 export const dynamic = "force-dynamic";
 
@@ -44,6 +51,9 @@ export async function GET(
       m.user_id,
       m.content,
       m.image_url,
+      m.attachment_name,
+      m.attachment_url,
+      m.poll_id,
       m.pinned,
       m.game_launch_title,
       m.game_launch_uri,
@@ -65,7 +75,68 @@ export async function GET(
   `;
 
   const messageIds = rows.map((r) => r.id as string);
+  const pollIds = rows
+    .map((r) => r.poll_id as string | null)
+    .filter((x): x is string => Boolean(x));
   const reactionsByMessage = new Map<string, MessageReactionDto[]>();
+  const pollsById = new Map<string, PollDto>();
+
+  if (pollIds.length > 0) {
+    const [pollRows, voteRows] = await Promise.all([
+      sql`
+        SELECT id, question, options_json
+        FROM pulse_polls
+        WHERE id = ANY(${pollIds}::uuid[])
+      `,
+      sql`
+        SELECT poll_id, option_index, COUNT(*)::int AS cnt, BOOL_OR(user_id = ${user.id}::uuid) AS voted_by_me
+        FROM pulse_poll_votes
+        WHERE poll_id = ANY(${pollIds}::uuid[])
+        GROUP BY poll_id, option_index
+      `,
+    ]);
+    const votesByPoll = new Map<
+      string,
+      Map<number, { cnt: number; me: boolean }>
+    >();
+    for (const vr of voteRows) {
+      const pid = vr.poll_id as string;
+      let m = votesByPoll.get(pid);
+      if (!m) {
+        m = new Map();
+        votesByPoll.set(pid, m);
+      }
+      m.set(Number(vr.option_index), {
+        cnt: Number(vr.cnt),
+        me: Boolean(vr.voted_by_me),
+      });
+    }
+    for (const pr of pollRows) {
+      const pid = pr.id as string;
+      const rawOpts = Array.isArray(pr.options_json)
+        ? (pr.options_json as string[])
+        : [];
+      const vm = votesByPoll.get(pid);
+      let totalVotes = 0;
+      const options = rawOpts.map((label, idx) => {
+        const entry = vm?.get(idx);
+        const votes = entry?.cnt ?? 0;
+        totalVotes += votes;
+        return {
+          index: idx,
+          label: String(label),
+          votes,
+          votedByMe: entry?.me ?? false,
+        };
+      });
+      pollsById.set(pid, {
+        id: pid,
+        question: pr.question as string,
+        totalVotes,
+        options,
+      });
+    }
+  }
 
   if (messageIds.length > 0) {
     const reactRows = await sql`
@@ -106,6 +177,9 @@ export async function GET(
           authorGame: (r.author_game as string | null) ?? null,
           content: r.content as string,
           imageUrl: (r.image_url as string | null) ?? null,
+          attachmentName: (r.attachment_name as string | null) ?? null,
+          attachmentUrl: (r.attachment_url as string | null) ?? null,
+          poll: r.poll_id ? (pollsById.get(r.poll_id as string) ?? null) : null,
           pinned: Boolean(r.pinned),
           gameLaunchTitle: (r.game_launch_title as string | null) ?? null,
           gameLaunchUri: (r.game_launch_uri as string | null) ?? null,
@@ -146,6 +220,8 @@ export async function POST(
     const body = (await req.json()) as {
       content?: string;
       imageUrl?: string | null;
+      attachmentName?: string | null;
+      attachmentUrl?: string | null;
       gameLaunchTitle?: string | null;
       gameLaunchUri?: string | null;
       replyToId?: string | null;
@@ -155,10 +231,17 @@ export async function POST(
     const imageUrl = isValidImageUrl(body.imageUrl)
       ? body.imageUrl.trim()
       : null;
+    const attachmentUrl = isValidAttachmentUrl(body.attachmentUrl)
+      ? body.attachmentUrl.trim()
+      : null;
+    const attachmentName =
+      attachmentUrl && typeof body.attachmentName === "string"
+        ? body.attachmentName.trim().slice(0, 120)
+        : null;
 
-    if (!content && !imageUrl) {
+    if (!content && !imageUrl && !attachmentUrl) {
       return NextResponse.json(
-        { detail: "Digite uma mensagem ou anexe uma imagem." },
+        { detail: "Digite uma mensagem ou anexe um arquivo." },
         { status: 400 }
       );
     }
@@ -198,9 +281,9 @@ export async function POST(
     }
 
     const [created] = await sql`
-      INSERT INTO pulse_messages (channel_id, user_id, content, image_url, game_launch_title, game_launch_uri, reply_to_id)
-      VALUES (${channelId}::uuid, ${user.id}::uuid, ${content}, ${imageUrl}, ${gameLaunchTitle}, ${gameLaunchUri}, ${replyTo ? replyTo.id : null}::uuid)
-      RETURNING id, channel_id, user_id, content, image_url, game_launch_title, game_launch_uri, reply_to_id, edited_at, created_at
+      INSERT INTO pulse_messages (channel_id, user_id, content, image_url, attachment_name, attachment_url, game_launch_title, game_launch_uri, reply_to_id)
+      VALUES (${channelId}::uuid, ${user.id}::uuid, ${content}, ${imageUrl}, ${attachmentName}, ${attachmentUrl}, ${gameLaunchTitle}, ${gameLaunchUri}, ${replyTo ? replyTo.id : null}::uuid)
+      RETURNING id, channel_id, user_id, content, image_url, attachment_name, attachment_url, game_launch_title, game_launch_uri, reply_to_id, edited_at, created_at
     `;
 
     const messageDto = {
@@ -212,6 +295,10 @@ export async function POST(
       authorGame: user.currentGame,
       content: created.content as string,
       imageUrl: (created.image_url as string | null) ?? null,
+      attachmentName: (created.attachment_name as string | null) ?? null,
+      attachmentUrl: (created.attachment_url as string | null) ?? null,
+      poll: null,
+      pinned: false,
       gameLaunchTitle: (created.game_launch_title as string | null) ?? null,
       gameLaunchUri: (created.game_launch_uri as string | null) ?? null,
       replyToId: replyTo?.id ?? null,

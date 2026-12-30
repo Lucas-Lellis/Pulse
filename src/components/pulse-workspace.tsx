@@ -3,8 +3,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowRightLeft,
+  BarChart2,
+  Calendar,
   Check,
   Copy,
+  ExternalLink,
+  FileText,
   Gamepad2,
   GripVertical,
   Hash,
@@ -18,6 +22,7 @@ import {
   MicOff,
   Monitor,
   MonitorOff,
+  Paperclip,
   Pencil,
   PhoneOff,
   Pin,
@@ -28,6 +33,7 @@ import {
   Search,
   Send,
   Settings,
+  Shield,
   Signal,
   Smile,
   Sun,
@@ -35,6 +41,7 @@ import {
   Trash2,
   Tv,
   UserMinus,
+  UserPlus,
   Users,
   Volume2,
   VolumeX,
@@ -43,8 +50,10 @@ import {
 import { FriendsDmView } from "@/components/friends-dm-view";
 import { GameHubView } from "@/components/game-hub-view";
 import { usePulse } from "@/components/pulse-providers";
+import { QuickSwitcherModal } from "@/components/quick-switcher-modal";
 import { RichMessageContent } from "@/components/rich-message-content";
 import { ScreenShareModal } from "@/components/screen-share-modal";
+import { SquadEventsModal } from "@/components/squad-events-modal";
 import { UserSettingsModal } from "@/components/user-settings-modal";
 import { VoiceStagePanel } from "@/components/voice-stage-panel";
 import {
@@ -56,17 +65,20 @@ import {
 } from "@/lib/audio-settings";
 import { compressImageFile } from "@/lib/image-utils";
 import {
+  playAudioDataUrl,
   playPulseSfx,
   playSoundboardClip,
   type SoundboardClipId,
 } from "@/lib/sound-effects";
 import type {
   ChannelDto,
+  CustomSoundDto,
   GameShortcutDto,
   MemberDto,
   MessageDto,
   MessageReactionDto,
   ServerDto,
+  ServerRoleDto,
   VoiceParticipantDto,
   WatchPartyState,
 } from "@/lib/types";
@@ -363,8 +375,40 @@ export function PulseWorkspace() {
   const [watchParty, setWatchParty] = useState<WatchPartyState | null>(null);
   const [watchPartyOpen, setWatchPartyOpen] = useState(false);
   const [watchPartyUrl, setWatchPartyUrl] = useState("");
+  const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [eventsModalOpen, setEventsModalOpen] = useState(false);
+  const [pollModalOpen, setPollModalOpen] = useState(false);
+  const [pollQuestion, setPollQuestion] = useState("");
+  const [pollOptions, setPollOptions] = useState(["", ""]);
+  const [draftAttachment, setDraftAttachment] = useState<{
+    name: string;
+    url: string;
+  } | null>(null);
+  const [serverRoles, setServerRoles] = useState<ServerRoleDto[]>([]);
+  const [newRoleName, setNewRoleName] = useState("");
+  const [newRoleColor, setNewRoleColor] = useState("#0066FF");
+  const [customSounds, setCustomSounds] = useState<CustomSoundDto[]>([]);
+  const [editChannelTopic, setEditChannelTopic] = useState("");
   const channelFileInputRef = useRef<HTMLInputElement | null>(null);
+  const generalFileInputRef = useRef<HTMLInputElement | null>(null);
+  const customSoundsRef = useRef<CustomSoundDto[]>([]);
   const lastTypingSentRef = useRef(0);
+
+  useEffect(() => {
+    customSoundsRef.current = customSounds;
+  }, [customSounds]);
+
+  // Atalho global Ctrl+K / Cmd+K -> Quick Switcher
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setQuickSwitcherOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
 
   // Voz & Tela (Engine Híbrido LiveKit SFU + WebRTC P2P HD + Ping + Push-to-Talk + Webcam)
   const roomRef = useRef<VoiceSessionController | null>(null);
@@ -399,6 +443,10 @@ export function PulseWorkspace() {
   const [editingChannel, setEditingChannel] = useState<ChannelDto | null>(null);
   const [editChannelName, setEditChannelName] = useState("");
 
+  useEffect(() => {
+    setEditChannelTopic(editingChannel?.topic ?? "");
+  }, [editingChannel]);
+
   // Cache em memória para troca instantânea (0ms) de servidores e canais + prefetch no hover
   const serverCacheRef = useRef<
     Map<
@@ -407,6 +455,7 @@ export function PulseWorkspace() {
         channels: ChannelDto[];
         members: MemberDto[];
         voiceParticipants: VoiceParticipantDto[];
+        roles: ServerRoleDto[];
       }
     >
   >(new Map());
@@ -608,6 +657,7 @@ export function PulseWorkspace() {
       channels?: ChannelDto[];
       members?: MemberDto[];
       voiceParticipants?: VoiceParticipantDto[];
+      roles?: ServerRoleDto[];
     };
     const seenVoice = new Set<string>();
     const dedupVoice = (data.voiceParticipants ?? []).filter((vp) => {
@@ -619,6 +669,7 @@ export function PulseWorkspace() {
       channels: data.channels ?? [],
       members: data.members ?? [],
       voiceParticipants: dedupVoice,
+      roles: data.roles ?? [],
     };
     serverCacheRef.current.set(serverId, entry);
     return entry;
@@ -656,6 +707,7 @@ export function PulseWorkspace() {
       if (!entry || activeServerIdRef.current !== serverId) return;
       setChannels(entry.channels);
       setMembers(entry.members);
+      setServerRoles(entry.roles);
       setVoiceParticipants(reconcileSelfVoice(entry.voiceParticipants));
       const firstText = entry.channels.find((c) => c.type === "text");
       setActiveTextChannelId((prev) => {
@@ -701,6 +753,12 @@ export function PulseWorkspace() {
   useEffect(() => {
     if (!activeServerId) return;
     void loadServerState(activeServerId);
+    fetch(`/api/servers/${activeServerId}/sounds`, { cache: "no-store" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { sounds?: CustomSoundDto[] } | null) => {
+        if (d?.sounds) setCustomSounds(d.sounds);
+      })
+      .catch(() => undefined);
     const id = window.setInterval(() => {
       void loadServerState(activeServerId);
     }, 4000);
@@ -1069,6 +1127,14 @@ export function PulseWorkspace() {
         playSoundboardClip(clipId, audioSettings.uiSounds);
         toast(`${fromName} tocou um efeito no Soundboard!`, "info");
       },
+      onCustomSound: (soundId, fromName) => {
+        if (voiceOpIdRef.current !== opId) return;
+        const found = customSoundsRef.current.find((s) => s.id === soundId);
+        if (found) {
+          playAudioDataUrl(found.audioData, audioSettings.uiSounds);
+          toast(`${fromName} tocou ${found.emoji} ${found.name}!`, "info");
+        }
+      },
       onMovedChannel: (newChannelId) => {
         if (voiceOpIdRef.current !== opId) return;
         toast("Você foi movido para outra sala de voz.", "info");
@@ -1202,6 +1268,151 @@ export function PulseWorkspace() {
     roomRef.current?.sendSoundboardClip(clipId);
   }
 
+  function handleTriggerCustomSound(sound: CustomSoundDto) {
+    playAudioDataUrl(sound.audioData, audioSettings.uiSounds);
+    roomRef.current?.sendCustomSound(sound.id);
+  }
+
+  async function handleUploadCustomSound(file: File) {
+    if (!activeServerId) return;
+    if (file.size > 500 * 1024) {
+      toast("O áudio precisa ter no máximo 500 KB.", "error");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const audioData = String(reader.result ?? "");
+      const cleanName = file.name.replace(/\.[^.]+$/, "").slice(0, 20) || "Som";
+      const res = await fetch(`/api/servers/${activeServerId}/sounds`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: cleanName, emoji: "🎵", audioData }),
+      });
+      if (res.ok) {
+        const d = (await res.json()) as { sound?: CustomSoundDto };
+        if (d.sound) {
+          setCustomSounds((prev) => [d.sound!, ...prev]);
+          toast(`Áudio "${d.sound.name}" adicionado ao Soundboard!`, "success");
+        }
+      } else {
+        toast("Não foi possível enviar o áudio.", "error");
+      }
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function handleAttachGeneralFile(file: File) {
+    if (file.size > 1_500_000) {
+      toast("Arquivo muito grande (máximo 1.5 MB).", "error");
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      setDraftAttachment({
+        name: file.name.slice(0, 120),
+        url: String(reader.result ?? ""),
+      });
+    };
+    reader.readAsDataURL(file);
+  }
+
+  async function handleCreatePoll(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeTextChannelId) return;
+    const cleanOpts = pollOptions.map((o) => o.trim()).filter(Boolean);
+    if (!pollQuestion.trim() || cleanOpts.length < 2) {
+      toast("Informe uma pergunta e pelo menos 2 opções.", "error");
+      return;
+    }
+    const res = await fetch(`/api/channels/${activeTextChannelId}/polls`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        question: pollQuestion.trim(),
+        options: cleanOpts,
+      }),
+    });
+    if (res.ok) {
+      setPollQuestion("");
+      setPollOptions(["", ""]);
+      setPollModalOpen(false);
+      toast("Enquete publicada no canal!", "success");
+    }
+  }
+
+  async function handleVotePoll(pollId: string, optionIndex: number) {
+    if (!activeTextChannelId) return;
+    const res = await fetch(`/api/channels/${activeTextChannelId}/polls`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ pollId, optionIndex }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { poll?: MessageDto["poll"] };
+      if (data.poll) {
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.poll?.id === pollId ? { ...m, poll: data.poll } : m
+          )
+        );
+      }
+    }
+  }
+
+  async function handleCreateRole(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeServerId || newRoleName.trim().length < 2) return;
+    const res = await fetch(`/api/servers/${activeServerId}/roles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: newRoleName.trim(), color: newRoleColor }),
+    });
+    if (res.ok) {
+      setNewRoleName("");
+      await loadServerState(activeServerId);
+      toast("Cargo criado!", "success");
+    }
+  }
+
+  async function handleToggleMemberRole(
+    targetUserId: string,
+    roleId: string,
+    assigned: boolean
+  ) {
+    if (!activeServerId) return;
+    const res = await fetch(`/api/servers/${activeServerId}/roles`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ targetUserId, roleId, assigned }),
+    });
+    if (res.ok) {
+      await loadServerState(activeServerId);
+    }
+  }
+
+  async function handleQuickAddFriend(targetUserId: string) {
+    const res = await fetch("/api/friends", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ userId: targetUserId }),
+    });
+    const d = (await res.json()) as { message?: string; detail?: string };
+    toast(d.message || d.detail || "Pedido enviado!", res.ok ? "success" : "info");
+  }
+
+  async function handleQuickOpenDm(targetUserId: string) {
+    const res = await fetch("/api/dm", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ peerId: targetUserId }),
+    });
+    if (res.ok) {
+      setSelectedPersonId(null);
+      setViewMode("home");
+      toast("Conversa privada aberta em Amigos & DMs!", "success");
+    }
+  }
+
   async function handleTogglePinMessage(m: MessageDto) {
     if (!activeTextChannelId) return;
     const nextPinned = !m.pinned;
@@ -1265,13 +1476,19 @@ export function PulseWorkspace() {
     }).catch(() => undefined);
   }
 
-  // Enviar mensagem (otimista 0ms + suporte a imagem/print + resposta/quote)
+  // Enviar mensagem (otimista 0ms + suporte a imagem/print + arquivo + resposta/quote)
   async function handleSendMessage(e: React.FormEvent) {
     e.preventDefault();
-    if (!user || !activeTextChannelId || (!draft.trim() && !draftImage) || sending)
+    if (
+      !user ||
+      !activeTextChannelId ||
+      (!draft.trim() && !draftImage && !draftAttachment) ||
+      sending
+    )
       return;
     const text = draft.trim();
     const img = draftImage;
+    const att = draftAttachment;
     const replyTarget = replyingTo;
     const tempId = `temp-${Date.now()}`;
     const optimistic: MessageDto = {
@@ -1283,6 +1500,8 @@ export function PulseWorkspace() {
       authorGame: user.currentGame,
       content: text,
       imageUrl: img,
+      attachmentName: att?.name ?? null,
+      attachmentUrl: att?.url ?? null,
       gameLaunchTitle: null,
       gameLaunchUri: null,
       replyToId: replyTarget?.id ?? null,
@@ -1305,6 +1524,7 @@ export function PulseWorkspace() {
     });
     setDraft("");
     setDraftImage(null);
+    setDraftAttachment(null);
     setReplyingTo(null);
     setSending(true);
 
@@ -1317,6 +1537,8 @@ export function PulseWorkspace() {
           body: JSON.stringify({
             content: text,
             imageUrl: img,
+            attachmentName: att?.name ?? null,
+            attachmentUrl: att?.url ?? null,
             replyToId: replyTarget?.id ?? null,
           }),
         }
@@ -1333,6 +1555,7 @@ export function PulseWorkspace() {
         setMessages((prev) => prev.filter((m) => m.id !== tempId));
         setDraft(text);
         setDraftImage(img);
+        setDraftAttachment(att);
       }
     } finally {
       setSending(false);
@@ -1447,6 +1670,7 @@ export function PulseWorkspace() {
       body: JSON.stringify({
         channelId: editingChannel.id,
         channelName: editChannelName.trim(),
+        channelTopic: editChannelTopic.trim() || null,
       }),
     });
     const data = (await res.json()) as {
@@ -2510,9 +2734,33 @@ export function PulseWorkspace() {
             <h1 className="font-display truncate text-base font-extrabold text-[var(--text-primary)]">
               {activeTextChannel?.name ?? "geral"}
             </h1>
+            {activeTextChannel?.topic ? (
+              <span className="hidden truncate border-l border-[var(--border-subtle)] pl-2.5 text-xs text-[var(--text-muted)] lg:inline">
+                {activeTextChannel.topic}
+              </span>
+            ) : null}
           </div>
 
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setQuickSwitcherOpen(true)}
+              title="Quick Switcher (Ctrl+K)"
+              className="hidden h-9 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 text-xs font-bold text-[var(--text-muted)] hover:border-[#0066FF] hover:text-[var(--text-primary)] md:inline-flex cursor-pointer"
+            >
+              <Search className="h-3.5 w-3.5" />
+              <span className="font-mono-data text-[10px]">Ctrl+K</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setEventsModalOpen(true)}
+              title="Jogatinas & Eventos do Squad"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 text-xs font-bold text-[var(--text-muted)] hover:border-[#0066FF] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Calendar className="h-3.5 w-3.5" />
+              <span className="hidden xl:inline">Eventos</span>
+            </button>
             <div className="relative hidden sm:block">
               <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-[var(--text-muted)]" />
               <input
@@ -2694,6 +2942,9 @@ export function PulseWorkspace() {
             onStopScreenShare={() => void handleToggleScreenShare()}
             onToggleCamera={() => void handleToggleCamera()}
             onTriggerSoundboard={handleTriggerSoundboard}
+            customSounds={customSounds}
+            onTriggerCustomSound={handleTriggerCustomSound}
+            onUploadCustomSound={handleUploadCustomSound}
             onSelectPerson={setSelectedPersonId}
           />
         ) : null}
@@ -2962,6 +3213,70 @@ export function PulseWorkspace() {
                             />
                           </button>
                         ) : null}
+                        {m.attachmentUrl && m.attachmentName ? (
+                          <a
+                            href={m.attachmentUrl}
+                            download={m.attachmentName}
+                            className="mt-2 inline-flex items-center gap-2.5 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-card)] px-3.5 py-2.5 text-xs font-bold text-[var(--text-primary)] transition hover:border-[#0066FF]"
+                          >
+                            <FileText className="h-4 w-4 text-[var(--accent-text)]" />
+                            <span className="max-w-[240px] truncate">
+                              {m.attachmentName}
+                            </span>
+                            <span className="rounded-full bg-[var(--accent-soft)] px-2 py-0.5 text-[10px] text-[var(--accent-text)]">
+                              Baixar
+                            </span>
+                          </a>
+                        ) : null}
+                        {m.poll ? (
+                          <div className="mt-2 max-w-md space-y-2 rounded-2xl border border-[var(--accent-border)] bg-[var(--surface-card)] p-3.5">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-extrabold text-[var(--text-primary)]">
+                                {m.poll.question}
+                              </span>
+                              <span className="font-mono-data text-[10px] font-bold text-[var(--text-muted)]">
+                                {m.poll.totalVotes}{" "}
+                                {m.poll.totalVotes === 1 ? "voto" : "votos"}
+                              </span>
+                            </div>
+                            <div className="space-y-1.5">
+                              {m.poll.options.map((opt) => {
+                                const pct =
+                                  m.poll!.totalVotes > 0
+                                    ? Math.round(
+                                        (opt.votes / m.poll!.totalVotes) * 100
+                                      )
+                                    : 0;
+                                return (
+                                  <button
+                                    key={opt.index}
+                                    type="button"
+                                    onClick={() =>
+                                      void handleVotePoll(m.poll!.id, opt.index)
+                                    }
+                                    className={`relative flex w-full items-center justify-between overflow-hidden rounded-xl border px-3 py-2 text-left text-xs font-bold transition cursor-pointer ${
+                                      opt.votedByMe
+                                        ? "border-[#0066FF] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                                        : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-secondary)] hover:border-[#0066FF]"
+                                    }`}
+                                  >
+                                    <span
+                                      className="pointer-events-none absolute inset-y-0 left-0 bg-[#0066FF]/20 transition-all"
+                                      style={{ width: `${pct}%` }}
+                                    />
+                                    <span className="relative z-10 truncate">
+                                      {opt.votedByMe ? "✓ " : ""}
+                                      {opt.label}
+                                    </span>
+                                    <span className="relative z-10 font-mono-data text-[11px]">
+                                      {pct}% ({opt.votes})
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        ) : null}
                       </>
                     )}
 
@@ -3141,7 +3456,25 @@ export function PulseWorkspace() {
           );
         })()}
 
-        {/* Barra de Envio de Mensagem (com Ctrl+V print, anexo e SSE) */}
+        {/* Preview de Arquivo anexado */}
+        {draftAttachment ? (
+          <div className="flex items-center gap-2.5 border-t border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-4 py-2 text-xs">
+            <FileText className="h-4 w-4 text-[var(--accent-text)]" />
+            <span className="flex-1 truncate font-bold text-[var(--text-primary)]">
+              {draftAttachment.name}
+            </span>
+            <button
+              type="button"
+              onClick={() => setDraftAttachment(null)}
+              aria-label="Remover arquivo"
+              className="text-[var(--text-muted)] hover:text-[#F83A3A] cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        ) : null}
+
+        {/* Barra de Envio de Mensagem (com Ctrl+V print, anexo, arquivo, enquete e SSE) */}
         <form
           onSubmit={handleSendMessage}
           className="flex items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--surface-header)] px-4 py-3"
@@ -3157,6 +3490,16 @@ export function PulseWorkspace() {
               e.target.value = "";
             }}
           />
+          <input
+            ref={generalFileInputRef}
+            type="file"
+            className="hidden"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (file) handleAttachGeneralFile(file);
+              e.target.value = "";
+            }}
+          />
           <button
             type="button"
             onClick={() => channelFileInputRef.current?.click()}
@@ -3165,6 +3508,24 @@ export function PulseWorkspace() {
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text-secondary)] transition hover:border-[#0066FF] hover:text-[var(--text-primary)] cursor-pointer"
           >
             <ImagePlus className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => generalFileInputRef.current?.click()}
+            title="Anexar arquivo (.txt, .pdf, .zip até 1.5MB)"
+            aria-label="Anexar arquivo"
+            className="hidden h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text-secondary)] transition hover:border-[#0066FF] hover:text-[var(--text-primary)] sm:flex cursor-pointer"
+          >
+            <Paperclip className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setPollModalOpen(true)}
+            title="Criar Enquete (Poll)"
+            aria-label="Criar enquete"
+            className="hidden h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text-secondary)] transition hover:border-[#0066FF] hover:text-[var(--text-primary)] sm:flex cursor-pointer"
+          >
+            <BarChart2 className="h-4 w-4" />
           </button>
           <div className="relative">
             <button
@@ -3230,7 +3591,7 @@ export function PulseWorkspace() {
           />
           <button
             type="submit"
-            disabled={(!draft.trim() && !draftImage) || sending}
+            disabled={(!draft.trim() && !draftImage && !draftAttachment) || sending}
             aria-label="Enviar mensagem"
             className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-[#0066FF] text-white shadow-[0_6px_16px_-4px_rgba(0,102,255,0.55)] transition hover:bg-[#1a75ff] disabled:opacity-40 cursor-pointer"
           >
@@ -3294,10 +3655,24 @@ export function PulseWorkspace() {
                   </div>
                   <div className="min-w-0 flex-1">
                     <div className="flex items-center gap-1.5">
-                      <p className="truncate text-xs font-bold text-[var(--text-primary)]">
+                      <p
+                        className="truncate text-xs font-bold text-[var(--text-primary)]"
+                        style={
+                          m.customRoles?.[0]?.color
+                            ? { color: m.customRoles[0].color }
+                            : undefined
+                        }
+                      >
                         {m.name}
                       </p>
-                      {m.role === "owner" ? (
+                      {m.customRoles?.[0] ? (
+                        <span
+                          className="rounded px-1 py-0.5 text-[9px] font-bold text-white"
+                          style={{ backgroundColor: m.customRoles[0].color }}
+                        >
+                          {m.customRoles[0].name}
+                        </span>
+                      ) : m.role === "owner" ? (
                         <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9px] font-bold text-[var(--accent-text)]">
                           DONO
                         </span>
@@ -3546,6 +3921,52 @@ export function PulseWorkspace() {
               </div>
             </div>
 
+            {/* Cargos Coloridos do Squad (apenas dono) */}
+            {activeServer.role === "owner" ? (
+              <div className="space-y-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-3.5">
+                <p className="flex items-center gap-1.5 text-[11px] font-bold text-[var(--text-muted)] uppercase">
+                  <Shield className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+                  Cargos coloridos ({serverRoles.length})
+                </p>
+                {serverRoles.length > 0 ? (
+                  <div className="flex flex-wrap gap-1.5">
+                    {serverRoles.map((r) => (
+                      <span
+                        key={r.id}
+                        className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold text-white"
+                        style={{ backgroundColor: r.color }}
+                      >
+                        {r.name}
+                      </span>
+                    ))}
+                  </div>
+                ) : null}
+                <form onSubmit={handleCreateRole} className="flex items-center gap-1.5">
+                  <input
+                    type="color"
+                    value={newRoleColor}
+                    onChange={(e) => setNewRoleColor(e.target.value)}
+                    aria-label="Cor do cargo"
+                    className="h-9 w-9 shrink-0 cursor-pointer rounded-lg border border-[var(--border-strong)] bg-transparent p-0.5"
+                  />
+                  <input
+                    type="text"
+                    value={newRoleName}
+                    onChange={(e) => setNewRoleName(e.target.value)}
+                    placeholder="Novo cargo (ex: Admin, VIP)"
+                    maxLength={28}
+                    className="h-9 flex-1 rounded-xl border border-[var(--border-strong)] bg-[var(--surface-card)] px-3 text-xs focus:border-[#0066FF] focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="h-9 rounded-full bg-[#0066FF] px-3.5 text-xs font-bold text-white hover:bg-[#1a75ff] cursor-pointer"
+                  >
+                    Criar
+                  </button>
+                </form>
+              </div>
+            ) : null}
+
             <div className="border-t border-[var(--border-subtle)] pt-4">
               {activeServer.role === "owner" ? (
                 confirmDeleteServer ? (
@@ -3625,12 +4046,20 @@ export function PulseWorkspace() {
                 <div className="impact-card w-full max-w-sm space-y-4 p-5">
                   <div className="flex items-center justify-between gap-3">
                     <div className="flex items-center gap-3 min-w-0">
-                      <span
-                        className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl text-sm font-extrabold text-white"
-                        style={{ backgroundColor: personColor }}
-                      >
-                        {personName.charAt(0).toUpperCase()}
-                      </span>
+                      {member?.avatarUrl ? (
+                        <img
+                          src={member.avatarUrl}
+                          alt={personName}
+                          className="h-11 w-11 shrink-0 rounded-2xl object-cover"
+                        />
+                      ) : (
+                        <span
+                          className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl text-sm font-extrabold text-white"
+                          style={{ backgroundColor: personColor }}
+                        >
+                          {personName.charAt(0).toUpperCase()}
+                        </span>
+                      )}
                       <div className="min-w-0">
                         <p className="font-display truncate text-base font-extrabold text-[var(--text-primary)]">
                           {personName} {isSelf ? "(Você)" : ""}
@@ -3657,6 +4086,93 @@ export function PulseWorkspace() {
                       <X className="h-4 w-4" />
                     </button>
                   </div>
+
+                  {/* Bio, Selo Steam e Ações Sociais (DM / Amigo) */}
+                  {member?.bio ? (
+                    <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 py-2 text-xs text-[var(--text-secondary)]">
+                      {member.bio}
+                    </p>
+                  ) : null}
+
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {!isSelf ? (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => void handleQuickOpenDm(selectedPersonId)}
+                          className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#0066FF] px-3 text-xs font-bold text-white hover:bg-[#1a75ff] cursor-pointer"
+                        >
+                          <MessageSquare className="h-3.5 w-3.5" />
+                          Mensagem DM
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleQuickAddFriend(selectedPersonId)
+                          }
+                          className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 text-xs font-bold text-[var(--text-primary)] hover:border-[#0066FF] cursor-pointer"
+                        >
+                          <UserPlus className="h-3.5 w-3.5" />
+                          Adicionar amigo
+                        </button>
+                      </>
+                    ) : null}
+                    {member?.steamProfileUrl ? (
+                      <a
+                        href={member.steamProfileUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex h-8 items-center gap-1 rounded-full border border-[#1b2838] bg-[#16202d] px-3 text-xs font-bold text-sky-300 hover:brightness-110"
+                      >
+                        Steam
+                        <ExternalLink className="h-3 w-3" />
+                      </a>
+                    ) : null}
+                  </div>
+
+                  {/* Cargos do Membro (dono pode atribuir/remover) */}
+                  {serverRoles.length > 0 ? (
+                    <div className="space-y-1.5">
+                      <p className="flex items-center gap-1 text-[10px] font-extrabold tracking-wider text-[var(--text-muted)] uppercase">
+                        <Shield className="h-3 w-3" />
+                        Cargos no Squad
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {serverRoles.map((r) => {
+                          const hasRole = Boolean(
+                            member?.customRoles?.some((cr) => cr.id === r.id)
+                          );
+                          return (
+                            <button
+                              key={r.id}
+                              type="button"
+                              disabled={!isOwner}
+                              onClick={() =>
+                                void handleToggleMemberRole(
+                                  selectedPersonId,
+                                  r.id,
+                                  !hasRole
+                                )
+                              }
+                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-bold transition ${
+                                isOwner ? "cursor-pointer" : "cursor-default"
+                              } ${
+                                hasRole
+                                  ? "border-transparent text-white"
+                                  : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-muted)] opacity-60 hover:opacity-100"
+                              }`}
+                              style={
+                                hasRole ? { backgroundColor: r.color } : undefined
+                              }
+                            >
+                              {hasRole ? "✓ " : "+ "}
+                              {r.name}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
 
                   {/* Controles Locais de Som (para qualquer outra pessoa) */}
                   {!isSelf ? (
@@ -3862,11 +4378,26 @@ export function PulseWorkspace() {
                   className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 text-sm focus:border-[#0066FF] focus:outline-none"
                 />
               </div>
+              {editingChannel.type === "text" ? (
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-[var(--text-muted)] uppercase">
+                    Tópico / Descrição do canal
+                  </label>
+                  <input
+                    type="text"
+                    value={editChannelTopic}
+                    onChange={(e) => setEditChannelTopic(e.target.value)}
+                    placeholder="Ex: Papo solto e combinados do squad"
+                    maxLength={140}
+                    className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 text-xs focus:border-[#0066FF] focus:outline-none"
+                  />
+                </div>
+              ) : null}
               <button
                 type="submit"
                 className="h-10 w-full rounded-full bg-[#0066FF] text-xs font-extrabold text-white hover:bg-[#1a75ff] cursor-pointer"
               >
-                Salvar nome
+                Salvar canal
               </button>
             </form>
 
@@ -3941,6 +4472,102 @@ export function PulseWorkspace() {
             className="max-h-[90dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
           />
         </div>
+      ) : null}
+
+      {/* Modal: Criar Enquete (Poll) no Canal */}
+      {pollModalOpen ? (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPollModalOpen(false);
+          }}
+        >
+          <form
+            onSubmit={handleCreatePoll}
+            className="impact-card w-full max-w-md space-y-4 rounded-3xl p-6"
+          >
+            <div className="flex items-center justify-between">
+              <h2 className="font-display text-base font-extrabold text-[var(--text-primary)]">
+                Criar Enquete no Canal
+              </h2>
+              <button
+                type="button"
+                onClick={() => setPollModalOpen(false)}
+                className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <input
+              type="text"
+              value={pollQuestion}
+              onChange={(e) => setPollQuestion(e.target.value)}
+              placeholder="Pergunta (ex: Qual jogo hoje?)"
+              autoFocus
+              className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3 text-sm focus:border-[#0066FF] focus:outline-none"
+            />
+            <div className="space-y-2">
+              {pollOptions.map((opt, idx) => (
+                <input
+                  key={idx}
+                  type="text"
+                  value={opt}
+                  onChange={(e) =>
+                    setPollOptions((prev) =>
+                      prev.map((v, i) => (i === idx ? e.target.value : v))
+                    )
+                  }
+                  placeholder={`Opção ${idx + 1}`}
+                  className="h-9 w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 text-xs focus:border-[#0066FF] focus:outline-none"
+                />
+              ))}
+              {pollOptions.length < 5 ? (
+                <button
+                  type="button"
+                  onClick={() => setPollOptions((prev) => [...prev, ""])}
+                  className="text-xs font-bold text-[var(--accent-text)] cursor-pointer"
+                >
+                  + Adicionar opção
+                </button>
+              ) : null}
+            </div>
+            <button
+              type="submit"
+              className="h-10 w-full rounded-full bg-[#0066FF] text-xs font-extrabold text-white hover:bg-[#1a75ff] cursor-pointer"
+            >
+              Publicar Enquete
+            </button>
+          </form>
+        </div>
+      ) : null}
+
+      {/* Quick Switcher (Ctrl+K) */}
+      <QuickSwitcherModal
+        open={quickSwitcherOpen}
+        onClose={() => setQuickSwitcherOpen(false)}
+        servers={servers}
+        channels={channels}
+        members={members}
+        games={games}
+        onSelectServer={handleSelectServer}
+        onSelectTextChannel={handleSelectTextChannel}
+        onJoinVoice={(chId) => void handleJoinVoice(chId)}
+        onSelectMember={(uid) => setSelectedPersonId(uid)}
+        onLaunchGame={(g) => void handleLaunchGame(g)}
+        onOpenHome={() => setViewMode("home")}
+      />
+
+      {/* Eventos / Jogatinas do Squad */}
+      {activeServer ? (
+        <SquadEventsModal
+          open={eventsModalOpen}
+          onClose={() => setEventsModalOpen(false)}
+          serverId={activeServer.id}
+          serverName={activeServer.name}
+          myUserId={user.id}
+        />
       ) : null}
     </div>
   );

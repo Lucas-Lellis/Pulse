@@ -30,6 +30,7 @@ export interface ServerDto {
   id: string;
   name: string;
   iconColor: string;
+  iconUrl?: string | null;
   inviteCode: string;
   ownerId: string;
   role: "owner" | "member";
@@ -40,8 +41,53 @@ export interface ChannelDto {
   id: string;
   serverId: string;
   name: string;
+  topic?: string | null;
   type: ChannelType;
   position: number;
+}
+
+export interface PollOptionDto {
+  index: number;
+  label: string;
+  votes: number;
+  votedByMe: boolean;
+}
+
+export interface PollDto {
+  id: string;
+  question: string;
+  totalVotes: number;
+  options: PollOptionDto[];
+}
+
+export interface ServerRoleDto {
+  id: string;
+  serverId: string;
+  name: string;
+  color: string;
+  position: number;
+}
+
+export interface SquadEventDto {
+  id: string;
+  serverId: string;
+  creatorId: string;
+  creatorName: string;
+  title: string;
+  gameTitle: string | null;
+  startsAt: string;
+  goingCount: number;
+  maybeCount: number;
+  myRsvp: "going" | "maybe" | "declined" | null;
+  goingNames: string[];
+}
+
+export interface CustomSoundDto {
+  id: string;
+  serverId: string;
+  name: string;
+  emoji: string;
+  audioData: string;
 }
 
 export interface MessageReactionDto {
@@ -65,6 +111,9 @@ export interface MessageDto {
   authorGame: string | null;
   content: string;
   imageUrl?: string | null;
+  attachmentName?: string | null;
+  attachmentUrl?: string | null;
+  poll?: PollDto | null;
   pinned?: boolean;
   gameLaunchTitle: string | null;
   gameLaunchUri: string | null;
@@ -84,6 +133,9 @@ export interface MemberDto {
   bio?: string | null;
   presenceStatus?: PresenceStatus;
   role: "owner" | "member";
+  customRoles?: ServerRoleDto[];
+  steamProfileUrl?: string | null;
+  steamPersona?: string | null;
   currentGame: string | null;
   isOnline: boolean;
 }

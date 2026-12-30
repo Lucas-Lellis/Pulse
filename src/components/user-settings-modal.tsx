@@ -801,10 +801,43 @@ export function UserSettingsModal({
                       {testingMic ? "Parar teste" : "Testar agora"}
                     </button>
                   </div>
-                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-[var(--surface-card)]">
+                  <div className="relative h-2.5 w-full overflow-hidden rounded-full bg-[var(--surface-card)]">
                     <div
                       className="h-full rounded-full bg-[#22C55E] transition-all duration-75"
                       style={{ width: `${micLevel}%` }}
+                    />
+                    {audioSettings.noiseGateThreshold > 0 ? (
+                      <span
+                        title={`Noise Gate: ${audioSettings.noiseGateThreshold}%`}
+                        className="absolute top-0 bottom-0 w-0.5 bg-amber-400"
+                        style={{ left: `${audioSettings.noiseGateThreshold}%` }}
+                      />
+                    ) : null}
+                  </div>
+                  <div className="space-y-1 pt-1">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="font-bold text-[var(--text-secondary)]">
+                        Sensibilidade / Noise Gate (corta teclado e ruído)
+                      </span>
+                      <span className="font-mono-data font-bold text-amber-400">
+                        {audioSettings.noiseGateThreshold === 0
+                          ? "Automático"
+                          : `${audioSettings.noiseGateThreshold}%`}
+                      </span>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={80}
+                      step={5}
+                      value={audioSettings.noiseGateThreshold}
+                      onChange={(e) =>
+                        onAudioSettingsChange({
+                          ...audioSettings,
+                          noiseGateThreshold: Number(e.target.value),
+                        })
+                      }
+                      className="w-full accent-amber-400 cursor-pointer"
                     />
                   </div>
                   {micError ? (

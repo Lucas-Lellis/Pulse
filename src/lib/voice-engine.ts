@@ -28,6 +28,7 @@ export interface VoiceSessionController {
   stopScreenShare(): Promise<void>;
   setCameraEnabled(enabled: boolean): Promise<boolean>;
   sendSoundboardClip(clipId: SoundboardClipId): void;
+  sendCustomSound(soundId: string): void;
 }
 
 export type VoiceConnectionQuality = "excellent" | "good" | "poor" | "unknown";
@@ -41,6 +42,7 @@ export interface CreateVoiceSessionOpts {
   onLocalScreenChange: (stream: MediaStream | null) => void;
   onLocalCameraChange?: (stream: MediaStream | null) => void;
   onSoundboardClip?: (clipId: SoundboardClipId, fromName: string) => void;
+  onCustomSound?: (soundId: string, fromName: string) => void;
   onMovedChannel?: (newChannelId: string) => void;
   onForceDisconnect?: () => void;
   onServerMutedChange?: (serverMuted: boolean) => void;
@@ -175,10 +177,16 @@ class PulseLiveKitRoom implements VoiceSessionController {
         const parsed = JSON.parse(text) as {
           type?: string;
           clipId?: SoundboardClipId;
+          soundId?: string;
         };
         if (parsed.type === "soundboard" && parsed.clipId) {
           this.opts.onSoundboardClip?.(
             parsed.clipId,
+            participant?.name || "Amigo"
+          );
+        } else if (parsed.type === "custom_sound" && parsed.soundId) {
+          this.opts.onCustomSound?.(
+            parsed.soundId,
             participant?.name || "Amigo"
           );
         }
@@ -333,6 +341,20 @@ class PulseLiveKitRoom implements VoiceSessionController {
     }
   }
 
+  sendCustomSound(soundId: string): void {
+    if (!this.room) return;
+    try {
+      const bytes = new TextEncoder().encode(
+        JSON.stringify({ type: "custom_sound", soundId })
+      );
+      void this.room.localParticipant
+        .publishData(bytes, { reliable: true })
+        .catch(() => undefined);
+    } catch {
+      // noop
+    }
+  }
+
   async leave(opts?: { skipServerDelete?: boolean }): Promise<void> {
     this.closed = true;
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
@@ -439,5 +461,6 @@ export async function createPulseVoiceSession(
     stopScreenShare: () => p2p.stopScreenShare(),
     setCameraEnabled: async () => false,
     sendSoundboardClip: () => undefined,
+    sendCustomSound: () => undefined,
   };
 }

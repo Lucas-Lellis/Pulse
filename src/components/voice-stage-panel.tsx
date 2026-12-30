@@ -9,6 +9,7 @@ import {
   Monitor,
   MonitorOff,
   PictureInPicture2,
+  Plus,
   Radio,
   Sparkles,
   Video,
@@ -20,7 +21,11 @@ import {
   SOUNDBOARD_CLIPS,
   type SoundboardClipId,
 } from "@/lib/sound-effects";
-import type { ChannelDto, VoiceParticipantDto } from "@/lib/types";
+import type {
+  ChannelDto,
+  CustomSoundDto,
+  VoiceParticipantDto,
+} from "@/lib/types";
 import type { RemoteMediaState } from "@/lib/webrtc-room";
 
 function SpeakingBars({ active }: { active: boolean }) {
@@ -146,6 +151,9 @@ interface VoiceStagePanelProps {
   onStopScreenShare: () => void;
   onToggleCamera?: () => void;
   onTriggerSoundboard?: (clipId: SoundboardClipId) => void;
+  customSounds?: CustomSoundDto[];
+  onTriggerCustomSound?: (sound: CustomSoundDto) => void;
+  onUploadCustomSound?: (file: File) => Promise<void>;
   onSelectPerson: (userId: string) => void;
 }
 
@@ -165,10 +173,14 @@ export function VoiceStagePanel({
   onStopScreenShare,
   onToggleCamera,
   onTriggerSoundboard,
+  customSounds = [],
+  onTriggerCustomSound,
+  onUploadCustomSound,
   onSelectPerson,
 }: VoiceStagePanelProps) {
   const [collapsed, setCollapsed] = useState(false);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const soundFileRef = useRef<HTMLInputElement | null>(null);
   const [focusedStreamKey, setFocusedStreamKey] = useState<string | null>(null);
 
   const remoteScreens = remotes.filter((r) => r.screenStream);
@@ -271,7 +283,44 @@ export function VoiceStagePanel({
                         <span>{clip.label}</span>
                       </button>
                     ))}
+                    {customSounds.map((cs) => (
+                      <button
+                        key={cs.id}
+                        type="button"
+                        onClick={() => {
+                          onTriggerCustomSound?.(cs);
+                          setSoundboardOpen(false);
+                        }}
+                        className="flex items-center gap-1.5 rounded-xl border border-[var(--accent-border)] bg-[var(--accent-soft)]/50 px-2.5 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:border-[#0066FF] cursor-pointer"
+                      >
+                        <span>{cs.emoji}</span>
+                        <span className="truncate">{cs.name}</span>
+                      </button>
+                    ))}
                   </div>
+                  {onUploadCustomSound ? (
+                    <div className="mt-2 border-t border-[var(--border-subtle)] pt-2">
+                      <input
+                        ref={soundFileRef}
+                        type="file"
+                        accept="audio/*"
+                        className="hidden"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (file) void onUploadCustomSound(file);
+                          e.target.value = "";
+                        }}
+                      />
+                      <button
+                        type="button"
+                        onClick={() => soundFileRef.current?.click()}
+                        className="inline-flex h-8 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed border-[var(--border-strong)] text-[11px] font-bold text-[var(--text-secondary)] hover:border-[#0066FF] hover:text-[var(--accent-text)] cursor-pointer"
+                      >
+                        <Plus className="h-3.5 w-3.5" />
+                        Subir áudio (.mp3/.wav)
+                      </button>
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
             </div>

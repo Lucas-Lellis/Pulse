@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { generateInviteCode, getSessionUser } from "@/lib/server/auth";
 import { getSql } from "@/lib/server/db";
+import { isValidImageUrl } from "@/lib/server/realtime";
+import type { ServerRoleDto } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -31,9 +33,9 @@ export async function GET(
     WHERE last_heartbeat < now() - interval '25 seconds'
   `;
 
-  const [channels, members, voiceRows] = await Promise.all([
+  const [channels, members, voiceRows, roleRows, memberRoleRows] = await Promise.all([
     sql`
-      SELECT id, server_id, name, type, position
+      SELECT id, server_id, name, topic, type, position
       FROM pulse_channels
       WHERE server_id = ${serverId}::uuid
       ORDER BY type ASC, position ASC, created_at ASC
@@ -47,6 +49,8 @@ export async function GET(
         u.banner_color,
         u.bio,
         u.presence_status,
+        u.steam_profile_url,
+        u.steam_persona,
         u.current_game,
         (u.last_seen_at > now() - interval '2 minutes') AS is_online,
         m.role
@@ -72,28 +76,63 @@ export async function GET(
       WHERE c.server_id = ${serverId}::uuid
       ORDER BY u.name ASC
     `,
+    sql`
+      SELECT id, server_id, name, color, position
+      FROM pulse_roles
+      WHERE server_id = ${serverId}::uuid
+      ORDER BY position DESC, created_at ASC
+    `,
+    sql`
+      SELECT user_id, role_id
+      FROM pulse_member_roles
+      WHERE server_id = ${serverId}::uuid
+    `,
   ]);
+
+  const roles: ServerRoleDto[] = roleRows.map((r) => ({
+    id: r.id as string,
+    serverId: r.server_id as string,
+    name: r.name as string,
+    color: r.color as string,
+    position: Number(r.position ?? 0),
+  }));
+  const roleById = new Map(roles.map((r) => [r.id, r]));
+  const rolesByUser = new Map<string, ServerRoleDto[]>();
+  for (const mr of memberRoleRows) {
+    const r = roleById.get(mr.role_id as string);
+    if (!r) continue;
+    const uid = mr.user_id as string;
+    const list = rolesByUser.get(uid) ?? [];
+    list.push(r);
+    rolesByUser.set(uid, list);
+  }
 
   return NextResponse.json(
     {
+      roles,
       channels: channels.map((c) => ({
         id: c.id as string,
         serverId: c.server_id as string,
         name: c.name as string,
+        topic: (c.topic as string | null) ?? null,
         type: c.type as "text" | "voice",
         position: Number(c.position ?? 0),
       })),
       members: members.map((m) => {
         const status = (m.presence_status as string | null) ?? "online";
+        const uid = m.id as string;
         return {
-          id: m.id as string,
+          id: uid,
           name: m.name as string,
           avatarColor: m.avatar_color as string,
           avatarUrl: (m.avatar_url as string | null) ?? null,
           bannerColor: (m.banner_color as string | null) ?? null,
           bio: (m.bio as string | null) ?? null,
           presenceStatus: status,
+          steamProfileUrl: (m.steam_profile_url as string | null) ?? null,
+          steamPersona: (m.steam_persona as string | null) ?? null,
           role: m.role as "owner" | "member",
+          customRoles: rolesByUser.get(uid) ?? [],
           currentGame: (m.current_game as string | null) ?? null,
           isOnline: status === "invisible" ? false : Boolean(m.is_online),
         };
@@ -212,23 +251,28 @@ export async function PATCH(
 
   const body = (await req.json()) as {
     name?: string;
+    iconUrl?: string | null;
     regenerateInvite?: boolean;
     channelId?: string;
     channelName?: string;
+    channelTopic?: string | null;
   };
 
-  // Renomear canal específico
-  if (body.channelId && body.channelName !== undefined) {
+  // Renomear/atualizar tópico de canal específico
+  if (body.channelId && (body.channelName !== undefined || body.channelTopic !== undefined)) {
     const chId = String(body.channelId).trim();
     const [existingCh] = await sql`
-      SELECT id, type FROM pulse_channels
+      SELECT id, name, topic, type FROM pulse_channels
       WHERE id = ${chId}::uuid AND server_id = ${serverId}::uuid
       LIMIT 1
     `;
     if (!existingCh) {
       return NextResponse.json({ detail: "Canal não encontrado." }, { status: 404 });
     }
-    const rawName = String(body.channelName).trim();
+    const rawName =
+      body.channelName !== undefined
+        ? String(body.channelName).trim()
+        : (existingCh.name as string);
     const cleanName =
       existingCh.type === "text"
         ? rawName
@@ -243,11 +287,17 @@ export async function PATCH(
         { status: 400 }
       );
     }
+    const nextTopic =
+      body.channelTopic !== undefined
+        ? body.channelTopic && String(body.channelTopic).trim()
+          ? String(body.channelTopic).trim().slice(0, 140)
+          : null
+        : ((existingCh.topic as string | null) ?? null);
     const [updatedCh] = await sql`
       UPDATE pulse_channels
-      SET name = ${cleanName}
+      SET name = ${cleanName}, topic = ${nextTopic}
       WHERE id = ${chId}::uuid AND server_id = ${serverId}::uuid
-      RETURNING id, server_id, name, type, position
+      RETURNING id, server_id, name, topic, type, position
     `;
     return NextResponse.json(
       {
@@ -255,6 +305,7 @@ export async function PATCH(
           id: updatedCh.id as string,
           serverId: updatedCh.server_id as string,
           name: updatedCh.name as string,
+          topic: (updatedCh.topic as string | null) ?? null,
           type: updatedCh.type as "text" | "voice",
           position: Number(updatedCh.position ?? 0),
         },
@@ -276,13 +327,29 @@ export async function PATCH(
   const nextCode = body.regenerateInvite
     ? generateInviteCode()
     : (srv.invite_code as string);
+  const nextIconUrl =
+    body.iconUrl !== undefined
+      ? body.iconUrl === null || body.iconUrl === ""
+        ? null
+        : isValidImageUrl(body.iconUrl)
+          ? body.iconUrl.trim()
+          : undefined
+      : undefined;
 
-  const [updated] = await sql`
-    UPDATE pulse_servers
-    SET name = ${nextName}, invite_code = ${nextCode}
-    WHERE id = ${serverId}::uuid
-    RETURNING id, name, icon_color, invite_code, owner_id
-  `;
+  const [updated] =
+    nextIconUrl !== undefined
+      ? await sql`
+          UPDATE pulse_servers
+          SET name = ${nextName}, invite_code = ${nextCode}, icon_url = ${nextIconUrl}
+          WHERE id = ${serverId}::uuid
+          RETURNING id, name, icon_color, icon_url, invite_code, owner_id
+        `
+      : await sql`
+          UPDATE pulse_servers
+          SET name = ${nextName}, invite_code = ${nextCode}
+          WHERE id = ${serverId}::uuid
+          RETURNING id, name, icon_color, icon_url, invite_code, owner_id
+        `;
 
   return NextResponse.json(
     {
@@ -290,6 +357,7 @@ export async function PATCH(
         id: updated.id as string,
         name: updated.name as string,
         iconColor: updated.icon_color as string,
+        iconUrl: (updated.icon_url as string | null) ?? null,
         inviteCode: updated.invite_code as string,
         ownerId: updated.owner_id as string,
         role: "owner" as const,
