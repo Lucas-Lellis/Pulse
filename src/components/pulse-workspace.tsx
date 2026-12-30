@@ -338,7 +338,8 @@ export function PulseWorkspace() {
     >
   >(new Map());
   const messagesCacheRef = useRef<Map<string, MessageDto[]>>(new Map());
-  const joiningVoiceRef = useRef(false);
+  const voiceOpIdRef = useRef(0);
+  const activeVoiceChannelIdRef = useRef<string | null>(null);
 
   // Modais Servidor / Canal + Drawer Mobile
   const [serverModalOpen, setServerModalOpen] = useState(false);
@@ -455,13 +456,39 @@ export function PulseWorkspace() {
     return entry;
   }, []);
 
+  const reconcileSelfVoice = useCallback(
+    (list: VoiceParticipantDto[]): VoiceParticipantDto[] => {
+      if (!user) return list;
+      const myCh = activeVoiceChannelIdRef.current;
+      const withoutMe = list.filter((p) => p.userId !== user.id);
+      if (!myCh) return withoutMe;
+      const existingMe = list.find(
+        (p) => p.userId === user.id && p.channelId === myCh
+      );
+      return [
+        ...withoutMe,
+        existingMe ?? {
+          channelId: myCh,
+          userId: user.id,
+          name: user.name,
+          avatarColor: user.avatarColor,
+          muted,
+          deafened,
+          screenSharing: Boolean(localScreen),
+          currentGame: user.currentGame,
+        },
+      ];
+    },
+    [user, muted, deafened, localScreen]
+  );
+
   const loadServerState = useCallback(
     async (serverId: string) => {
       const entry = await fetchServerData(serverId);
       if (!entry) return;
       setChannels(entry.channels);
       setMembers(entry.members);
-      setVoiceParticipants(entry.voiceParticipants);
+      setVoiceParticipants(reconcileSelfVoice(entry.voiceParticipants));
       const firstText = entry.channels.find((c) => c.type === "text");
       setActiveTextChannelId((prev) =>
         prev && entry.channels.some((c) => c.id === prev && c.type === "text")
@@ -469,7 +496,7 @@ export function PulseWorkspace() {
           : firstText?.id ?? null
       );
     },
-    [fetchServerData]
+    [fetchServerData, reconcileSelfVoice]
   );
 
   // Troca instantânea (0ms) de servidor usando cache em memória
@@ -554,16 +581,23 @@ export function PulseWorkspace() {
     };
   }, []);
 
-  // Ações de Voz & Tela (com troca otimista 0ms e zero duplicação de perfil)
+  // Ações de Voz & Tela (com opId monotônico: troca instantânea, zero duplicação, zero reconexão fantasma)
   async function handleJoinVoice(channelId: string) {
-    if (!user || joiningVoiceRef.current) return;
-    if (activeVoiceChannelId === channelId) return;
-    joiningVoiceRef.current = true;
+    if (!user) return;
+    if (activeVoiceChannelIdRef.current === channelId) return;
 
-    // Atualização otimista imediata: move o usuário para a nova sala sem duplicar
+    const opId = ++voiceOpIdRef.current;
+    const prevRoom = roomRef.current;
+    roomRef.current = null;
+    activeVoiceChannelIdRef.current = channelId;
+
+    // Atualização otimista imediata (0ms)
     setActiveVoiceChannelId(channelId);
     setMuted(false);
     setDeafened(false);
+    setLocalScreen(null);
+    setRemotes([]);
+    setSpeakingPeers({});
     setVoiceParticipants((prev) => [
       ...prev.filter((p) => p.userId !== user.id),
       {
@@ -578,64 +612,83 @@ export function PulseWorkspace() {
       },
     ]);
 
-    try {
-      if (roomRef.current) {
-        await roomRef.current.leave();
-        roomRef.current = null;
-      }
+    // Encerra a sala anterior sem esperar DELETE /api/voice (POST /api/voice da nova sala já move no banco)
+    if (prevRoom) {
+      await prevRoom.leave({ skipServerDelete: true }).catch(() => undefined);
+    }
 
-      const room = await createPulseVoiceSession({
-        channelId,
-        myUserId: user.id,
-        audioSettings,
-        onRemotesChange: setRemotes,
-        onParticipantsChange: (list) => {
-          setVoiceParticipants((prev) => {
-            const incomingIds = new Set(list.map((p) => p.userId));
-            // Remove quem já veio na nova sala (inclusive o próprio usuário de salas antigas) para NUNCA duplicar
-            const others = prev.filter(
-              (p) => p.channelId !== channelId && !incomingIds.has(p.userId)
-            );
-            return [...others, ...list];
-          });
-        },
-        onLocalScreenChange: setLocalScreen,
-        onMovedChannel: (newChannelId) => {
-          toast("Você foi movido para outra sala de voz.", "info");
-          void handleJoinVoice(newChannelId);
-        },
-        onForceDisconnect: () => {
-          toast("Você foi desconectado da sala de voz.", "info");
-          void handleLeaveVoice();
-        },
-        onServerMutedChange: (isServerMuted) => {
-          if (isServerMuted) setMuted(true);
-        },
-        onLocalSpeakingChange: (speaking) => {
-          setSpeakingPeers((prev) =>
-            prev[user.id] === speaking ? prev : { ...prev, [user.id]: speaking }
+    // Se o usuário desconectou ou clicou em outra sala durante o await, aborta imediatamente
+    if (voiceOpIdRef.current !== opId) return;
+
+    const room = await createPulseVoiceSession({
+      channelId,
+      myUserId: user.id,
+      audioSettings,
+      onRemotesChange: (next) => {
+        if (voiceOpIdRef.current === opId) setRemotes(next);
+      },
+      onParticipantsChange: (list) => {
+        if (voiceOpIdRef.current !== opId) return;
+        setVoiceParticipants((prev) => {
+          const incomingIds = new Set(list.map((p) => p.userId));
+          const others = prev.filter(
+            (p) => p.channelId !== channelId && !incomingIds.has(p.userId)
           );
-        },
-        onRemoteSpeakingMap: (map) => {
-          setSpeakingPeers((prev) => ({ ...prev, ...map }));
-        },
-      });
+          return reconcileSelfVoice([...others, ...list]);
+        });
+      },
+      onLocalScreenChange: (stream) => {
+        if (voiceOpIdRef.current === opId) setLocalScreen(stream);
+      },
+      onMovedChannel: (newChannelId) => {
+        if (voiceOpIdRef.current !== opId) return;
+        toast("Você foi movido para outra sala de voz.", "info");
+        void handleJoinVoice(newChannelId);
+      },
+      onForceDisconnect: () => {
+        if (voiceOpIdRef.current !== opId) return;
+        toast("Você foi desconectado da sala de voz.", "info");
+        void handleLeaveVoice();
+      },
+      onServerMutedChange: (isServerMuted) => {
+        if (voiceOpIdRef.current === opId && isServerMuted) setMuted(true);
+      },
+      onLocalSpeakingChange: (speaking) => {
+        if (voiceOpIdRef.current !== opId) return;
+        setSpeakingPeers((prev) =>
+          prev[user.id] === speaking ? prev : { ...prev, [user.id]: speaking }
+        );
+      },
+      onRemoteSpeakingMap: (map) => {
+        if (voiceOpIdRef.current !== opId) return;
+        setSpeakingPeers((prev) => ({ ...prev, ...map }));
+      },
+    });
 
-      roomRef.current = room;
-      setVoiceEngineMode(room.mode);
-      await room.join();
-      toast(
-        room.mode === "sfu"
-          ? "Conectado via SFU Pro (alta escala)!"
-          : "Conectado ao canal de voz!",
-        "success"
-      );
-    } finally {
-      joiningVoiceRef.current = false;
+    // Checa de novo após pegar o token
+    if (voiceOpIdRef.current !== opId) {
+      void room.leave({ skipServerDelete: true });
+      return;
+    }
+
+    roomRef.current = room;
+    setVoiceEngineMode(room.mode);
+    await room.join();
+
+    // Se o usuário desconectou enquanto LiveKit estava conectando, derruba imediatamente!
+    if (voiceOpIdRef.current !== opId) {
+      if (roomRef.current === room) roomRef.current = null;
+      void room.leave();
+      return;
     }
   }
 
   async function handleLeaveVoice() {
+    voiceOpIdRef.current += 1;
+    activeVoiceChannelIdRef.current = null;
+    const prevRoom = roomRef.current;
+    roomRef.current = null;
+
     setActiveVoiceChannelId(null);
     setLocalScreen(null);
     setRemotes([]);
@@ -643,12 +696,12 @@ export function PulseWorkspace() {
     if (user) {
       setVoiceParticipants((prev) => prev.filter((p) => p.userId !== user.id));
     }
-    if (roomRef.current) {
-      await roomRef.current.leave();
-      roomRef.current = null;
+
+    if (prevRoom) {
+      await prevRoom.leave().catch(() => undefined);
+    } else {
+      await fetch("/api/voice", { method: "DELETE" }).catch(() => undefined);
     }
-    if (activeServerId) void loadServerState(activeServerId);
-    toast("Você saiu da chamada de voz.", "info");
   }
 
   function handleToggleMute() {

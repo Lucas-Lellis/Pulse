@@ -293,7 +293,7 @@ export class PulseVoiceRoom {
     await this.sendHeartbeat();
   }
 
-  async leave(): Promise<void> {
+  async leave(opts?: { skipServerDelete?: boolean }): Promise<void> {
     this.closed = true;
     if (this.signalTimer) window.clearInterval(this.signalTimer);
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
@@ -324,7 +324,9 @@ export class PulseVoiceRoom {
     this.onRemotesChange([]);
     this.onLocalScreenChange(null);
 
-    await fetch("/api/voice", { method: "DELETE" }).catch(() => undefined);
+    if (!opts?.skipServerDelete) {
+      await fetch("/api/voice", { method: "DELETE" }).catch(() => undefined);
+    }
   }
 
   private async sendHeartbeat() {

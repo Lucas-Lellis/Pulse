@@ -20,7 +20,7 @@ import {
 export interface VoiceSessionController {
   readonly mode: "sfu" | "p2p";
   join(): Promise<void>;
-  leave(): Promise<void>;
+  leave(opts?: { skipServerDelete?: boolean }): Promise<void>;
   setMuted(muted: boolean): void;
   setDeafened(deafened: boolean): void;
   startScreenShare(opts: ScreenShareOptions): Promise<boolean>;
@@ -224,7 +224,7 @@ class PulseLiveKitRoom implements VoiceSessionController {
     await this.sendHeartbeat();
   }
 
-  async leave(): Promise<void> {
+  async leave(opts?: { skipServerDelete?: boolean }): Promise<void> {
     this.closed = true;
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
     await this.room?.disconnect().catch(() => undefined);
@@ -232,7 +232,9 @@ class PulseLiveKitRoom implements VoiceSessionController {
     this.remotes.clear();
     this.opts.onRemotesChange([]);
     this.opts.onLocalScreenChange(null);
-    await fetch("/api/voice", { method: "DELETE" }).catch(() => undefined);
+    if (!opts?.skipServerDelete) {
+      await fetch("/api/voice", { method: "DELETE" }).catch(() => undefined);
+    }
   }
 
   private async sendHeartbeat() {
@@ -314,7 +316,7 @@ export async function createPulseVoiceSession(
   return {
     mode: "p2p",
     join: () => p2p.join(),
-    leave: () => p2p.leave(),
+    leave: (leaveOpts) => p2p.leave(leaveOpts),
     setMuted: (m) => p2p.setMuted(m),
     setDeafened: (d) => p2p.setDeafened(d),
     startScreenShare: (shareOpts) => p2p.startScreenShare(shareOpts),
