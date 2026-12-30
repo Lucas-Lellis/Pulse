@@ -10,9 +10,16 @@ import {
   MonitorOff,
   PictureInPicture2,
   Radio,
+  Sparkles,
+  Video,
+  VideoOff,
   Volume2,
   VolumeX,
 } from "lucide-react";
+import {
+  SOUNDBOARD_CLIPS,
+  type SoundboardClipId,
+} from "@/lib/sound-effects";
 import type { ChannelDto, VoiceParticipantDto } from "@/lib/types";
 import type { RemoteMediaState } from "@/lib/webrtc-room";
 
@@ -134,8 +141,11 @@ interface VoiceStagePanelProps {
   peerVolumes: Record<string, number>;
   peerLocalMuted: Record<string, boolean>;
   localScreen: MediaStream | null;
+  localCamera?: MediaStream | null;
   onOpenGoLive: () => void;
   onStopScreenShare: () => void;
+  onToggleCamera?: () => void;
+  onTriggerSoundboard?: (clipId: SoundboardClipId) => void;
   onSelectPerson: (userId: string) => void;
 }
 
@@ -150,15 +160,24 @@ export function VoiceStagePanel({
   peerVolumes,
   peerLocalMuted,
   localScreen,
+  localCamera,
   onOpenGoLive,
   onStopScreenShare,
+  onToggleCamera,
+  onTriggerSoundboard,
   onSelectPerson,
 }: VoiceStagePanelProps) {
   const [collapsed, setCollapsed] = useState(false);
+  const [soundboardOpen, setSoundboardOpen] = useState(false);
   const [focusedStreamKey, setFocusedStreamKey] = useState<string | null>(null);
 
   const remoteScreens = remotes.filter((r) => r.screenStream);
-  const hasAnyStream = Boolean(localScreen) || remoteScreens.length > 0;
+  const remoteCameras = remotes.filter((r) => r.cameraStream);
+  const hasAnyStream =
+    Boolean(localScreen) ||
+    Boolean(localCamera) ||
+    remoteScreens.length > 0 ||
+    remoteCameras.length > 0;
 
   return (
     <section className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-4 py-3">
@@ -194,7 +213,70 @@ export function VoiceStagePanel({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {onToggleCamera ? (
+            <button
+              type="button"
+              onClick={onToggleCamera}
+              title={localCamera ? "Desligar câmera" : "Ligar câmera"}
+              className={`inline-flex h-8 items-center gap-1.5 rounded-full px-3 text-xs font-bold transition cursor-pointer ${
+                localCamera
+                  ? "bg-[#22C55E] text-white hover:opacity-90"
+                  : "border border-[var(--border-strong)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-[#0066FF]"
+              }`}
+            >
+              {localCamera ? (
+                <VideoOff className="h-3.5 w-3.5" />
+              ) : (
+                <Video className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+              )}
+              <span className="hidden sm:inline">
+                {localCamera ? "Parar Câmera" : "Câmera"}
+              </span>
+            </button>
+          ) : null}
+
+          {onTriggerSoundboard ? (
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setSoundboardOpen((v) => !v)}
+                title="Soundboard do Squad"
+                className={`inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-bold transition cursor-pointer ${
+                  soundboardOpen
+                    ? "border-[#0066FF] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                    : "border-[var(--border-strong)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-[#0066FF]"
+                }`}
+              >
+                <Sparkles className="h-3.5 w-3.5 text-amber-400" />
+                <span className="hidden sm:inline">Soundboard</span>
+              </button>
+              {soundboardOpen ? (
+                <div className="absolute right-0 z-30 mt-2 w-60 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-2.5 shadow-2xl">
+                  <p className="mb-2 px-1 text-[10px] font-extrabold tracking-wider text-[var(--text-muted)] uppercase">
+                    Soundboard da Call
+                  </p>
+                  <div className="grid grid-cols-2 gap-1.5">
+                    {SOUNDBOARD_CLIPS.map((clip) => (
+                      <button
+                        key={clip.id}
+                        type="button"
+                        onClick={() => {
+                          onTriggerSoundboard(clip.id);
+                          setSoundboardOpen(false);
+                        }}
+                        className="flex items-center gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-2.5 py-2 text-xs font-bold text-[var(--text-primary)] transition hover:border-[#0066FF] hover:bg-[var(--accent-soft)] cursor-pointer"
+                      >
+                        <span>{clip.emoji}</span>
+                        <span>{clip.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+
           {localScreen ? (
             <button
               type="button"
@@ -236,6 +318,35 @@ export function VoiceStagePanel({
           {/* Streams de Tela Compartilhada (Modo Cinema clicável) */}
           {hasAnyStream ? (
             <div className="grid gap-3 md:grid-cols-2">
+              {localCamera ? (
+                <StreamTile
+                  stream={localCamera}
+                  label={`Câmera · ${myName} (Você)`}
+                  muted
+                  focused={focusedStreamKey === "local-cam"}
+                  onToggleFocus={() =>
+                    setFocusedStreamKey((prev) =>
+                      prev === "local-cam" ? null : "local-cam"
+                    )
+                  }
+                />
+              ) : null}
+              {remoteCameras.map((r) => {
+                const p = peers.find((x) => x.userId === r.userId);
+                return r.cameraStream ? (
+                  <StreamTile
+                    key={`cam-${r.userId}`}
+                    stream={r.cameraStream}
+                    label={`Câmera · ${p?.name ?? "Amigo"}`}
+                    focused={focusedStreamKey === `cam-${r.userId}`}
+                    onToggleFocus={() =>
+                      setFocusedStreamKey((prev) =>
+                        prev === `cam-${r.userId}` ? null : `cam-${r.userId}`
+                      )
+                    }
+                  />
+                ) : null;
+              })}
               {localScreen ? (
                 <StreamTile
                   stream={localScreen}

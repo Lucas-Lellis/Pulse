@@ -1,10 +1,18 @@
 import { NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/server/auth";
 import { getSql } from "@/lib/server/db";
+import { isValidImageUrl } from "@/lib/server/realtime";
+import type { PresenceStatus } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
 const HEX = /^#[0-9a-fA-F]{6}$/;
+const VALID_STATUSES = new Set<PresenceStatus>([
+  "online",
+  "idle",
+  "dnd",
+  "invisible",
+]);
 
 export async function GET() {
   const user = await getSessionUser();
@@ -22,6 +30,10 @@ export async function PATCH(req: Request) {
       currentGame?: string | null;
       name?: string;
       avatarColor?: string;
+      avatarUrl?: string | null;
+      bannerColor?: string | null;
+      bio?: string | null;
+      presenceStatus?: PresenceStatus;
     };
 
     const nextGame =
@@ -48,15 +60,47 @@ export async function PATCH(req: Request) {
         ? String(body.avatarColor).trim()
         : user.avatarColor;
 
+    const nextAvatarUrl =
+      body.avatarUrl !== undefined
+        ? body.avatarUrl === null || body.avatarUrl === ""
+          ? null
+          : isValidImageUrl(body.avatarUrl)
+            ? body.avatarUrl.trim()
+            : user.avatarUrl ?? null
+        : user.avatarUrl ?? null;
+
+    const nextBannerColor =
+      body.bannerColor !== undefined
+        ? body.bannerColor && HEX.test(String(body.bannerColor).trim())
+          ? String(body.bannerColor).trim()
+          : null
+        : user.bannerColor ?? null;
+
+    const nextBio =
+      body.bio !== undefined
+        ? typeof body.bio === "string" && body.bio.trim()
+          ? body.bio.trim().slice(0, 180)
+          : null
+        : user.bio ?? null;
+
+    const nextStatus: PresenceStatus =
+      body.presenceStatus && VALID_STATUSES.has(body.presenceStatus)
+        ? body.presenceStatus
+        : user.presenceStatus ?? "online";
+
     const sql = getSql();
     const [updated] = await sql`
       UPDATE pulse_users
       SET name = ${nextName},
           avatar_color = ${nextColor},
+          avatar_url = ${nextAvatarUrl},
+          banner_color = ${nextBannerColor},
+          bio = ${nextBio},
+          presence_status = ${nextStatus},
           current_game = ${nextGame},
           last_seen_at = now()
       WHERE id = ${user.id}::uuid
-      RETURNING id, name, email, avatar_color, current_game, steam_id, steam_persona, steam_avatar_url, steam_profile_url
+      RETURNING id, name, email, avatar_color, avatar_url, banner_color, bio, presence_status, current_game, steam_id, steam_persona, steam_avatar_url, steam_profile_url
     `;
 
     return NextResponse.json(
@@ -66,6 +110,11 @@ export async function PATCH(req: Request) {
           name: updated.name as string,
           email: updated.email as string,
           avatarColor: updated.avatar_color as string,
+          avatarUrl: (updated.avatar_url as string | null) ?? null,
+          bannerColor: (updated.banner_color as string | null) ?? null,
+          bio: (updated.bio as string | null) ?? null,
+          presenceStatus:
+            (updated.presence_status as PresenceStatus) ?? "online",
           currentGame: (updated.current_game as string | null) ?? null,
           steamId: (updated.steam_id as string | null) ?? null,
           steamPersona: (updated.steam_persona as string | null) ?? null,

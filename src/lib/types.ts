@@ -8,11 +8,17 @@ export type GamePlatform =
   | "riot"
   | "custom";
 
+export type PresenceStatus = "online" | "idle" | "dnd" | "invisible";
+
 export interface PulseUser {
   id: string;
   name: string;
   email: string;
   avatarColor: string;
+  avatarUrl?: string | null;
+  bannerColor?: string | null;
+  bio?: string | null;
+  presenceStatus?: PresenceStatus;
   currentGame: string | null;
   steamId?: string | null;
   steamPersona?: string | null;
@@ -59,6 +65,7 @@ export interface MessageDto {
   authorGame: string | null;
   content: string;
   imageUrl?: string | null;
+  pinned?: boolean;
   gameLaunchTitle: string | null;
   gameLaunchUri: string | null;
   replyToId: string | null;
@@ -72,9 +79,20 @@ export interface MemberDto {
   id: string;
   name: string;
   avatarColor: string;
+  avatarUrl?: string | null;
+  bannerColor?: string | null;
+  bio?: string | null;
+  presenceStatus?: PresenceStatus;
   role: "owner" | "member";
   currentGame: string | null;
   isOnline: boolean;
+}
+
+export interface WatchPartyState {
+  videoId: string;
+  playing: boolean;
+  startedBy: string;
+  updatedAt: string;
 }
 
 export interface VoiceParticipantDto {

@@ -43,6 +43,10 @@ export async function GET(
         u.id,
         u.name,
         u.avatar_color,
+        u.avatar_url,
+        u.banner_color,
+        u.bio,
+        u.presence_status,
         u.current_game,
         (u.last_seen_at > now() - interval '2 minutes') AS is_online,
         m.role
@@ -79,14 +83,21 @@ export async function GET(
         type: c.type as "text" | "voice",
         position: Number(c.position ?? 0),
       })),
-      members: members.map((m) => ({
-        id: m.id as string,
-        name: m.name as string,
-        avatarColor: m.avatar_color as string,
-        role: m.role as "owner" | "member",
-        currentGame: (m.current_game as string | null) ?? null,
-        isOnline: Boolean(m.is_online),
-      })),
+      members: members.map((m) => {
+        const status = (m.presence_status as string | null) ?? "online";
+        return {
+          id: m.id as string,
+          name: m.name as string,
+          avatarColor: m.avatar_color as string,
+          avatarUrl: (m.avatar_url as string | null) ?? null,
+          bannerColor: (m.banner_color as string | null) ?? null,
+          bio: (m.bio as string | null) ?? null,
+          presenceStatus: status,
+          role: m.role as "owner" | "member",
+          currentGame: (m.current_game as string | null) ?? null,
+          isOnline: status === "invisible" ? false : Boolean(m.is_online),
+        };
+      }),
       voiceParticipants: voiceRows.map((v) => ({
         channelId: v.channel_id as string,
         userId: v.user_id as string,

@@ -6,13 +6,21 @@ import {
   ImagePlus,
   Loader2,
   MessageSquare,
+  Mic,
+  MicOff,
+  Phone,
+  PhoneOff,
   Send,
   Trash2,
   UserCheck,
   UserPlus,
   Users,
+  Video,
+  VideoOff,
   X,
 } from "lucide-react";
+import { Room, RoomEvent, Track } from "livekit-client";
+import { RichMessageContent } from "@/components/rich-message-content";
 import { compressImageFile } from "@/lib/image-utils";
 import { playPulseSfx } from "@/lib/sound-effects";
 import type {
@@ -70,6 +78,95 @@ export function FriendsDmView({
   const [sseConnected, setSseConnected] = useState(false);
   const dmEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  // Call 1-para-1 direta na DM via LiveKit SFU
+  const dmRoomRef = useRef<Room | null>(null);
+  const [dmCallActive, setDmCallActive] = useState(false);
+  const [dmCallMuted, setDmCallMuted] = useState(false);
+  const [dmCallCam, setDmCallCam] = useState(false);
+  const [dmCallRemoteCount, setDmCallRemoteCount] = useState(0);
+  const [dmRemoteVideo, setDmRemoteVideo] = useState<MediaStream | null>(null);
+  const dmRemoteAudioRef = useRef<HTMLAudioElement | null>(null);
+  const dmRemoteVideoRef = useRef<HTMLVideoElement | null>(null);
+
+  useEffect(() => {
+    if (dmRemoteVideoRef.current && dmRemoteVideo) {
+      dmRemoteVideoRef.current.srcObject = dmRemoteVideo;
+      dmRemoteVideoRef.current.play().catch(() => undefined);
+    }
+  }, [dmRemoteVideo]);
+
+  const stopDmCall = useCallback(async () => {
+    const r = dmRoomRef.current;
+    dmRoomRef.current = null;
+    if (r) {
+      await r.disconnect().catch(() => undefined);
+    }
+    setDmCallActive(false);
+    setDmCallMuted(false);
+    setDmCallCam(false);
+    setDmCallRemoteCount(0);
+    setDmRemoteVideo(null);
+    if (dmRemoteAudioRef.current) dmRemoteAudioRef.current.srcObject = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      void stopDmCall();
+    };
+  }, [stopDmCall, activeThreadId]);
+
+  async function handleStartDmCall() {
+    if (!activeThreadId || dmCallActive) return;
+    try {
+      const res = await fetch("/api/voice/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dmThreadId: activeThreadId }),
+      });
+      if (!res.ok) return;
+      const data = (await res.json()) as {
+        mode?: string;
+        url?: string;
+        token?: string;
+      };
+      if (data.mode !== "sfu" || !data.url || !data.token) return;
+
+      const room = new Room({ adaptiveStream: false, dynacast: true });
+      dmRoomRef.current = room;
+
+      room.on(RoomEvent.ParticipantConnected, () => {
+        setDmCallRemoteCount(room.remoteParticipants.size);
+        playPulseSfx("peerJoin", uiSounds);
+      });
+      room.on(RoomEvent.ParticipantDisconnected, () => {
+        setDmCallRemoteCount(room.remoteParticipants.size);
+        setDmRemoteVideo(null);
+        playPulseSfx("peerLeave", uiSounds);
+      });
+      room.on(RoomEvent.TrackSubscribed, (track) => {
+        if (track.kind === Track.Kind.Audio && dmRemoteAudioRef.current) {
+          dmRemoteAudioRef.current.srcObject = new MediaStream([
+            track.mediaStreamTrack,
+          ]);
+          dmRemoteAudioRef.current.play().catch(() => undefined);
+        } else if (track.kind === Track.Kind.Video) {
+          setDmRemoteVideo(new MediaStream([track.mediaStreamTrack]));
+        }
+      });
+      room.on(RoomEvent.TrackUnsubscribed, (track) => {
+        if (track.kind === Track.Kind.Video) setDmRemoteVideo(null);
+      });
+
+      await room.connect(data.url, data.token);
+      await room.localParticipant.setMicrophoneEnabled(true).catch(() => undefined);
+      setDmCallRemoteCount(room.remoteParticipants.size);
+      setDmCallActive(true);
+      playPulseSfx("join", uiSounds);
+    } catch {
+      await stopDmCall();
+    }
+  }
 
   const loadFriendsAndThreads = useCallback(async () => {
     try {
@@ -136,6 +233,17 @@ export function FriendsDmView({
         });
         if (msg.senderId !== user.id) {
           playPulseSfx("message", uiSounds);
+          if (
+            typeof document !== "undefined" &&
+            document.hidden &&
+            typeof Notification !== "undefined" &&
+            Notification.permission === "granted"
+          ) {
+            new Notification(`Pulse · ${msg.senderName}`, {
+              body: msg.content || "📷 Enviou uma imagem",
+              icon: "/icon.svg",
+            });
+          }
         }
         setThreads((prev) =>
           prev.map((t) =>
@@ -621,21 +729,106 @@ export function FriendsDmView({
                 </p>
               </div>
             </div>
-            <span
-              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-bold ${
-                sseConnected
-                  ? "bg-[#22C55E]/15 text-[#22C55E]"
-                  : "bg-[var(--surface-subtle)] text-[var(--text-muted)]"
-              }`}
-            >
+            <div className="flex items-center gap-2">
+              {dmCallActive ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !dmCallMuted;
+                      setDmCallMuted(next);
+                      void dmRoomRef.current?.localParticipant
+                        .setMicrophoneEnabled(!next)
+                        .catch(() => undefined);
+                      playPulseSfx(next ? "mute" : "unmute", uiSounds);
+                    }}
+                    title={dmCallMuted ? "Ativar mic" : "Mutar mic"}
+                    className={`flex h-8 w-8 items-center justify-center rounded-full cursor-pointer ${
+                      dmCallMuted
+                        ? "bg-[#F83A3A] text-white"
+                        : "bg-[var(--surface-subtle)] text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {dmCallMuted ? (
+                      <MicOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Mic className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const next = !dmCallCam;
+                      await dmRoomRef.current?.localParticipant
+                        .setCameraEnabled(next)
+                        .catch(() => undefined);
+                      setDmCallCam(next);
+                    }}
+                    title={dmCallCam ? "Desligar câmera" : "Ligar câmera"}
+                    className={`flex h-8 w-8 items-center justify-center rounded-full cursor-pointer ${
+                      dmCallCam
+                        ? "bg-[#22C55E] text-white"
+                        : "bg-[var(--surface-subtle)] text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {dmCallCam ? (
+                      <VideoOff className="h-3.5 w-3.5" />
+                    ) : (
+                      <Video className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      playPulseSfx("leave", uiSounds);
+                      void stopDmCall();
+                    }}
+                    title="Encerrar chamada"
+                    className="inline-flex h-8 items-center gap-1 rounded-full bg-[#F83A3A] px-3 text-xs font-bold text-white cursor-pointer"
+                  >
+                    <PhoneOff className="h-3.5 w-3.5" />
+                    Sair ({dmCallRemoteCount + 1})
+                  </button>
+                </>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => void handleStartDmCall()}
+                  title="Iniciar chamada de voz/vídeo privada"
+                  className="inline-flex h-8 items-center gap-1.5 rounded-full bg-[#22C55E] px-3 text-xs font-bold text-white transition hover:brightness-110 cursor-pointer"
+                >
+                  <Phone className="h-3.5 w-3.5" />
+                  Ligar
+                </button>
+              )}
               <span
-                className={`h-1.5 w-1.5 rounded-full ${
-                  sseConnected ? "bg-[#22C55E]" : "bg-zinc-500"
+                className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-bold ${
+                  sseConnected
+                    ? "bg-[#22C55E]/15 text-[#22C55E]"
+                    : "bg-[var(--surface-subtle)] text-[var(--text-muted)]"
                 }`}
-              />
-              {sseConnected ? "Tempo real" : "Conectando"}
-            </span>
+              >
+                <span
+                  className={`h-1.5 w-1.5 rounded-full ${
+                    sseConnected ? "bg-[#22C55E]" : "bg-zinc-500"
+                  }`}
+                />
+                {sseConnected ? "Tempo real" : "Conectando"}
+              </span>
+            </div>
           </header>
+
+          <audio ref={dmRemoteAudioRef} autoPlay playsInline className="hidden" />
+          {dmCallActive && dmRemoteVideo ? (
+            <div className="border-b border-[var(--border-subtle)] bg-black p-2">
+              <video
+                ref={dmRemoteVideoRef}
+                autoPlay
+                playsInline
+                className="mx-auto max-h-60 rounded-xl object-contain"
+              />
+            </div>
+          ) : null}
 
           <div className="flex-1 space-y-3 overflow-y-auto px-4 py-4">
             {dmMessages.length === 0 ? (
@@ -665,9 +858,7 @@ export function FriendsDmView({
                       </span>
                     </div>
                     {m.content ? (
-                      <p className="mt-0.5 whitespace-pre-wrap break-words text-sm text-[var(--text-secondary)]">
-                        {m.content}
-                      </p>
+                      <RichMessageContent content={m.content} myName={user.name} />
                     ) : null}
                     {m.imageUrl ? (
                       <button

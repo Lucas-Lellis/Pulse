@@ -10,6 +10,7 @@ import {
   type RemoteTrackPublication,
 } from "livekit-client";
 import type { PulseAudioSettings } from "@/lib/audio-settings";
+import type { SoundboardClipId } from "@/lib/sound-effects";
 import type { VoiceParticipantDto } from "@/lib/types";
 import {
   PulseVoiceRoom,
@@ -25,6 +26,8 @@ export interface VoiceSessionController {
   setDeafened(deafened: boolean): void;
   startScreenShare(opts: ScreenShareOptions): Promise<boolean>;
   stopScreenShare(): Promise<void>;
+  setCameraEnabled(enabled: boolean): Promise<boolean>;
+  sendSoundboardClip(clipId: SoundboardClipId): void;
 }
 
 export type VoiceConnectionQuality = "excellent" | "good" | "poor" | "unknown";
@@ -36,6 +39,8 @@ export interface CreateVoiceSessionOpts {
   onRemotesChange: (remotes: RemoteMediaState[]) => void;
   onParticipantsChange: (participants: VoiceParticipantDto[]) => void;
   onLocalScreenChange: (stream: MediaStream | null) => void;
+  onLocalCameraChange?: (stream: MediaStream | null) => void;
+  onSoundboardClip?: (clipId: SoundboardClipId, fromName: string) => void;
   onMovedChannel?: (newChannelId: string) => void;
   onForceDisconnect?: () => void;
   onServerMutedChange?: (serverMuted: boolean) => void;
@@ -111,6 +116,8 @@ class PulseLiveKitRoom implements VoiceSessionController {
           cur.screenStream = new MediaStream([track.mediaStreamTrack]);
         } else if (pub.source === Track.Source.ScreenShareAudio) {
           cur.screenAudioStream = new MediaStream([track.mediaStreamTrack]);
+        } else if (pub.source === Track.Source.Camera) {
+          cur.cameraStream = new MediaStream([track.mediaStreamTrack]);
         } else if (track.kind === Track.Kind.Audio) {
           cur.audioStream = new MediaStream([track.mediaStreamTrack]);
         }
@@ -132,6 +139,7 @@ class PulseLiveKitRoom implements VoiceSessionController {
         if (pub.source === Track.Source.ScreenShare) cur.screenStream = null;
         else if (pub.source === Track.Source.ScreenShareAudio)
           cur.screenAudioStream = null;
+        else if (pub.source === Track.Source.Camera) cur.cameraStream = null;
         else if (pub.kind === Track.Kind.Audio) cur.audioStream = null;
         this.remotes.set(uid, { ...cur });
         this.emitRemotes();
@@ -159,6 +167,24 @@ class PulseLiveKitRoom implements VoiceSessionController {
               ? "poor"
               : "unknown";
       this.opts.onPingChange?.(this.lastPingMs, mapped);
+    });
+
+    room.on(RoomEvent.DataReceived, (payload, participant) => {
+      try {
+        const text = new TextDecoder().decode(payload);
+        const parsed = JSON.parse(text) as {
+          type?: string;
+          clipId?: SoundboardClipId;
+        };
+        if (parsed.type === "soundboard" && parsed.clipId) {
+          this.opts.onSoundboardClip?.(
+            parsed.clipId,
+            participant?.name || "Amigo"
+          );
+        }
+      } catch {
+        // noop
+      }
     });
 
     room.on(RoomEvent.ActiveSpeakersChanged, (speakers) => {
@@ -273,6 +299,40 @@ class PulseLiveKitRoom implements VoiceSessionController {
     await this.sendHeartbeat();
   }
 
+  async setCameraEnabled(enabled: boolean): Promise<boolean> {
+    if (!this.room) return false;
+    try {
+      const pub = await this.room.localParticipant.setCameraEnabled(enabled);
+      if (enabled && pub?.track?.mediaStreamTrack) {
+        this.opts.onLocalCameraChange?.(
+          new MediaStream([pub.track.mediaStreamTrack])
+        );
+        return true;
+      }
+      if (!enabled) {
+        this.opts.onLocalCameraChange?.(null);
+        return true;
+      }
+      return false;
+    } catch {
+      return false;
+    }
+  }
+
+  sendSoundboardClip(clipId: SoundboardClipId): void {
+    if (!this.room) return;
+    try {
+      const bytes = new TextEncoder().encode(
+        JSON.stringify({ type: "soundboard", clipId })
+      );
+      void this.room.localParticipant
+        .publishData(bytes, { reliable: true })
+        .catch(() => undefined);
+    } catch {
+      // noop
+    }
+  }
+
   async leave(opts?: { skipServerDelete?: boolean }): Promise<void> {
     this.closed = true;
     if (this.heartbeatTimer) window.clearInterval(this.heartbeatTimer);
@@ -281,6 +341,7 @@ class PulseLiveKitRoom implements VoiceSessionController {
     this.remotes.clear();
     this.opts.onRemotesChange([]);
     this.opts.onLocalScreenChange(null);
+    this.opts.onLocalCameraChange?.(null);
     if (!opts?.skipServerDelete) {
       await fetch("/api/voice", { method: "DELETE" }).catch(() => undefined);
     }
@@ -376,5 +437,7 @@ export async function createPulseVoiceSession(
     setDeafened: (d) => p2p.setDeafened(d),
     startScreenShare: (shareOpts) => p2p.startScreenShare(shareOpts),
     stopScreenShare: () => p2p.stopScreenShare(),
+    setCameraEnabled: async () => false,
+    sendSoundboardClip: () => undefined,
   };
 }

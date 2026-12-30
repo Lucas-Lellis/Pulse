@@ -115,3 +115,67 @@ export function playPulseSfx(kind: PulseSfxKind, enabled = true): void {
       break;
   }
 }
+
+export type SoundboardClipId =
+  | "airhorn"
+  | "gg"
+  | "fail"
+  | "rimshot"
+  | "hype"
+  | "alert";
+
+export const SOUNDBOARD_CLIPS: Array<{
+  id: SoundboardClipId;
+  label: string;
+  emoji: string;
+}> = [
+  { id: "airhorn", label: "Buzina", emoji: "📣" },
+  { id: "gg", label: "GG!", emoji: "🏆" },
+  { id: "fail", label: "Fail", emoji: "💀" },
+  { id: "rimshot", label: "Ba-Dum", emoji: "🥁" },
+  { id: "hype", label: "Hype", emoji: "🔥" },
+  { id: "alert", label: "Alerta", emoji: "🚨" },
+];
+
+export function playSoundboardClip(
+  clipId: SoundboardClipId,
+  enabled = true
+): void {
+  if (!enabled) return;
+  const ctx = getCtx();
+  if (!ctx) return;
+
+  switch (clipId) {
+    case "airhorn":
+      playTone(ctx, 392, 0, 0.14, 0.16, "sawtooth", 415);
+      playTone(ctx, 392, 0.16, 0.14, 0.16, "sawtooth", 415);
+      playTone(ctx, 392, 0.32, 0.42, 0.18, "sawtooth", 410);
+      break;
+    case "gg":
+      playTone(ctx, 523.25, 0, 0.1, 0.13, "triangle");
+      playTone(ctx, 659.25, 0.09, 0.1, 0.13, "triangle");
+      playTone(ctx, 783.99, 0.18, 0.12, 0.14, "triangle");
+      playTone(ctx, 1046.5, 0.29, 0.28, 0.15, "sine");
+      break;
+    case "fail":
+      playTone(ctx, 311.13, 0, 0.22, 0.14, "sawtooth", 293.66);
+      playTone(ctx, 277.18, 0.24, 0.22, 0.14, "sawtooth", 261.63);
+      playTone(ctx, 246.94, 0.48, 0.45, 0.14, "sawtooth", 196.0);
+      break;
+    case "rimshot":
+      playTone(ctx, 160, 0, 0.08, 0.18, "triangle", 70);
+      playTone(ctx, 220, 0.14, 0.08, 0.18, "triangle", 95);
+      playTone(ctx, 1800, 0.28, 0.24, 0.09, "square", 900);
+      break;
+    case "hype":
+      playTone(ctx, 330, 0, 0.08, 0.12, "square");
+      playTone(ctx, 440, 0.08, 0.08, 0.13, "square");
+      playTone(ctx, 554.37, 0.16, 0.08, 0.14, "square");
+      playTone(ctx, 659.25, 0.24, 0.22, 0.15, "triangle");
+      break;
+    case "alert":
+      playTone(ctx, 880, 0, 0.12, 0.13, "square", 660);
+      playTone(ctx, 880, 0.15, 0.12, 0.13, "square", 660);
+      break;
+  }
+}

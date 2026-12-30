@@ -30,6 +30,7 @@ export interface RemoteMediaState {
   audioStream: MediaStream | null;
   screenStream: MediaStream | null;
   screenAudioStream?: MediaStream | null;
+  cameraStream?: MediaStream | null;
   connectionState: "connecting" | "connected" | "failed";
 }
 

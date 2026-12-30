@@ -15,6 +15,7 @@ interface OwnedSteamGame {
 async function fetchOwnedSteamGames(steamId: string): Promise<{
   games: OwnedSteamGame[];
   privateError?: boolean;
+  missingApiKey?: boolean;
 }> {
   const apiKey = process.env.STEAM_API_KEY?.trim();
 
@@ -51,7 +52,7 @@ async function fetchOwnedSteamGames(steamId: string): Promise<{
     }
   }
 
-  // Fallback público sem precisar de STEAM_API_KEY (funciona com perfil + detalhes dos jogos públicos)
+  // Fallback público sem STEAM_API_KEY (a Steam agora redireciona /games/ para Sign In sem API Key)
   const xmlRes = await fetch(
     `https://steamcommunity.com/profiles/${steamId}/games/?tab=all&xml=1`,
     { headers: { "User-Agent": "PulseLauncher/1.0" } }
@@ -60,6 +61,9 @@ async function fetchOwnedSteamGames(steamId: string): Promise<{
     return { games: [], privateError: true };
   }
   const xml = await xmlRes.text();
+  if (xml.includes("<title>Steam Community :: Sign In</title>")) {
+    return { games: [], missingApiKey: true };
+  }
   if (xml.includes("<error>") || !xml.includes("<game>")) {
     return { games: [], privateError: true };
   }
@@ -102,9 +106,20 @@ export async function POST() {
   }
 
   try {
-    const { games: steamGames, privateError } = await fetchOwnedSteamGames(
-      user.steamId
-    );
+    const {
+      games: steamGames,
+      privateError,
+      missingApiKey,
+    } = await fetchOwnedSteamGames(user.steamId);
+    if (missingApiKey) {
+      return NextResponse.json(
+        {
+          detail:
+            "A Steam passou a exigir STEAM_API_KEY gratuita (steamcommunity.com/dev/apikey) configurada no servidor para importar a biblioteca.",
+        },
+        { status: 400 }
+      );
+    }
     if (privateError || steamGames.length === 0) {
       return NextResponse.json(
         {

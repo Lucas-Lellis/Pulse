@@ -130,7 +130,7 @@ export async function getSessionUser(): Promise<PulseUser | null> {
       UPDATE pulse_users
       SET last_seen_at = now()
       WHERE id = ${userId}::uuid
-      RETURNING id, name, email, avatar_color, current_game, steam_id, steam_persona, steam_avatar_url, steam_profile_url
+      RETURNING id, name, email, avatar_color, avatar_url, banner_color, bio, presence_status, current_game, steam_id, steam_persona, steam_avatar_url, steam_profile_url
     `;
     if (rows.length === 0) return null;
     const r = rows[0];
@@ -139,6 +139,11 @@ export async function getSessionUser(): Promise<PulseUser | null> {
       name: r.name as string,
       email: r.email as string,
       avatarColor: r.avatar_color as string,
+      avatarUrl: (r.avatar_url as string | null) ?? null,
+      bannerColor: (r.banner_color as string | null) ?? null,
+      bio: (r.bio as string | null) ?? null,
+      presenceStatus:
+        (r.presence_status as PulseUser["presenceStatus"]) ?? "online",
       currentGame: (r.current_game as string | null) ?? null,
       steamId: (r.steam_id as string | null) ?? null,
       steamPersona: (r.steam_persona as string | null) ?? null,

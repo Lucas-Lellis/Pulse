@@ -12,27 +12,49 @@ export async function POST(req: Request) {
   }
 
   try {
-    const body = (await req.json()) as { channelId?: string };
+    const body = (await req.json()) as {
+      channelId?: string;
+      dmThreadId?: string;
+    };
     const channelId = String(body.channelId ?? "").trim();
-    if (!channelId) {
+    const dmThreadId = String(body.dmThreadId ?? "").trim();
+
+    if (!channelId && !dmThreadId) {
       return NextResponse.json(
-        { detail: "channelId obrigatório." },
+        { detail: "channelId ou dmThreadId obrigatório." },
         { status: 400 }
       );
     }
 
     const sql = getSql();
-    const access = await sql`
-      SELECT 1
-      FROM pulse_channels c
-      INNER JOIN pulse_server_members m ON m.server_id = c.server_id
-      WHERE c.id = ${channelId}::uuid
-        AND m.user_id = ${user.id}::uuid
-        AND c.type = 'voice'
-      LIMIT 1
-    `;
-    if (access.length === 0) {
-      return NextResponse.json({ detail: "Acesso negado." }, { status: 403 });
+    let roomName = "";
+
+    if (dmThreadId) {
+      const dmAccess = await sql`
+        SELECT 1
+        FROM pulse_dm_threads
+        WHERE id = ${dmThreadId}::uuid
+          AND (user_a_id = ${user.id}::uuid OR user_b_id = ${user.id}::uuid)
+        LIMIT 1
+      `;
+      if (dmAccess.length === 0) {
+        return NextResponse.json({ detail: "Acesso negado." }, { status: 403 });
+      }
+      roomName = `pulse-dm-${dmThreadId}`;
+    } else {
+      const access = await sql`
+        SELECT 1
+        FROM pulse_channels c
+        INNER JOIN pulse_server_members m ON m.server_id = c.server_id
+        WHERE c.id = ${channelId}::uuid
+          AND m.user_id = ${user.id}::uuid
+          AND c.type = 'voice'
+        LIMIT 1
+      `;
+      if (access.length === 0) {
+        return NextResponse.json({ detail: "Acesso negado." }, { status: 403 });
+      }
+      roomName = `pulse-voice-${channelId}`;
     }
 
     const livekitUrl = process.env.LIVEKIT_URL?.trim();
@@ -50,7 +72,7 @@ export async function POST(req: Request) {
     });
 
     at.addGrant({
-      room: `pulse-voice-${channelId}`,
+      room: roomName,
       roomJoin: true,
       canPublish: true,
       canSubscribe: true,

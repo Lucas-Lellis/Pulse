@@ -20,6 +20,7 @@ import {
   MonitorOff,
   Pencil,
   PhoneOff,
+  Pin,
   Play,
   Plus,
   RefreshCw,
@@ -28,9 +29,11 @@ import {
   Send,
   Settings,
   Signal,
+  Smile,
   Sun,
   Moon,
   Trash2,
+  Tv,
   UserMinus,
   Users,
   Volume2,
@@ -40,6 +43,7 @@ import {
 import { FriendsDmView } from "@/components/friends-dm-view";
 import { GameHubView } from "@/components/game-hub-view";
 import { usePulse } from "@/components/pulse-providers";
+import { RichMessageContent } from "@/components/rich-message-content";
 import { ScreenShareModal } from "@/components/screen-share-modal";
 import { UserSettingsModal } from "@/components/user-settings-modal";
 import { VoiceStagePanel } from "@/components/voice-stage-panel";
@@ -51,7 +55,11 @@ import {
   type PulseAudioSettings,
 } from "@/lib/audio-settings";
 import { compressImageFile } from "@/lib/image-utils";
-import { playPulseSfx } from "@/lib/sound-effects";
+import {
+  playPulseSfx,
+  playSoundboardClip,
+  type SoundboardClipId,
+} from "@/lib/sound-effects";
 import type {
   ChannelDto,
   GameShortcutDto,
@@ -60,6 +68,7 @@ import type {
   MessageReactionDto,
   ServerDto,
   VoiceParticipantDto,
+  WatchPartyState,
 } from "@/lib/types";
 import {
   createPulseVoiceSession,
@@ -72,6 +81,12 @@ import type {
 } from "@/lib/webrtc-room";
 
 const QUICK_REACTIONS = ["🔥", "🎮", "😂", "👍", "❤️"];
+
+const EMOJI_PICKER_LIST = [
+  "😂", "🔥", "🎮", "🏆", "💀", "❤️", "👍", "👎",
+  "😎", "🤯", "🫡", "🤝", "⚡", "🎉", "👀", "🙏",
+  "😭", "😡", "🤔", "🚀", "💎", "👑", "🎯", "🔊",
+];
 
 function doesMessageMentionUser(content: string, userName: string): boolean {
   if (!content) return false;
@@ -343,16 +358,22 @@ export function PulseWorkspace() {
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
   const [typingPeers, setTypingPeers] = useState<Record<string, string>>({});
   const [sseLive, setSseLive] = useState(false);
+  const [pinsOpen, setPinsOpen] = useState(false);
+  const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
+  const [watchParty, setWatchParty] = useState<WatchPartyState | null>(null);
+  const [watchPartyOpen, setWatchPartyOpen] = useState(false);
+  const [watchPartyUrl, setWatchPartyUrl] = useState("");
   const channelFileInputRef = useRef<HTMLInputElement | null>(null);
   const lastTypingSentRef = useRef(0);
 
-  // Voz & Tela (Engine Híbrido LiveKit SFU + WebRTC P2P HD + Ping + Push-to-Talk)
+  // Voz & Tela (Engine Híbrido LiveKit SFU + WebRTC P2P HD + Ping + Push-to-Talk + Webcam)
   const roomRef = useRef<VoiceSessionController | null>(null);
   const [voiceEngineMode, setVoiceEngineMode] = useState<"sfu" | "p2p">("p2p");
   const [voicePingMs, setVoicePingMs] = useState<number | null>(null);
   const [voiceQuality, setVoiceQuality] =
     useState<VoiceConnectionQuality>("unknown");
   const [pttActive, setPttActive] = useState(false);
+  const [localCamera, setLocalCamera] = useState<MediaStream | null>(null);
   const [activeVoiceChannelId, setActiveVoiceChannelId] = useState<
     string | null
   >(null);
@@ -749,6 +770,17 @@ export function PulseWorkspace() {
           if (doesMessageMentionUser(msg.content, user.name)) {
             playPulseSfx("mention", audioSettings.uiSounds);
             toast(`${msg.authorName} mencionou você!`, "info");
+            if (
+              typeof document !== "undefined" &&
+              document.hidden &&
+              typeof Notification !== "undefined" &&
+              Notification.permission === "granted"
+            ) {
+              new Notification(`Pulse · ${msg.authorName} mencionou você`, {
+                body: msg.content || "📷 Enviou uma imagem",
+                icon: "/icon.svg",
+              });
+            }
           } else {
             playPulseSfx("message", audioSettings.uiSounds);
           }
@@ -813,6 +845,35 @@ export function PulseWorkspace() {
           });
         }, 3200);
         typingTimeouts.set(payload.userId, t);
+      } catch {
+        // noop
+      }
+    });
+
+    es.addEventListener("pin", (ev) => {
+      if (activeTextChannelIdRef.current !== channelId) return;
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          id: string;
+          pinned: boolean;
+        };
+        setMessages((prev) => {
+          const next = prev.map((m) =>
+            m.id === payload.id ? { ...m, pinned: payload.pinned } : m
+          );
+          messagesCacheRef.current.set(channelId, next);
+          return next;
+        });
+      } catch {
+        // noop
+      }
+    });
+
+    es.addEventListener("watch_party", (ev) => {
+      if (activeTextChannelIdRef.current !== channelId) return;
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as WatchPartyState | null;
+        setWatchParty(payload);
       } catch {
         // noop
       }
@@ -1000,6 +1061,14 @@ export function PulseWorkspace() {
       onLocalScreenChange: (stream) => {
         if (voiceOpIdRef.current === opId) setLocalScreen(stream);
       },
+      onLocalCameraChange: (stream) => {
+        if (voiceOpIdRef.current === opId) setLocalCamera(stream);
+      },
+      onSoundboardClip: (clipId, fromName) => {
+        if (voiceOpIdRef.current !== opId) return;
+        playSoundboardClip(clipId, audioSettings.uiSounds);
+        toast(`${fromName} tocou um efeito no Soundboard!`, "info");
+      },
       onMovedChannel: (newChannelId) => {
         if (voiceOpIdRef.current !== opId) return;
         toast("Você foi movido para outra sala de voz.", "info");
@@ -1060,6 +1129,7 @@ export function PulseWorkspace() {
 
     setActiveVoiceChannelId(null);
     setLocalScreen(null);
+    setLocalCamera(null);
     setRemotes([]);
     setSpeakingPeers({});
     setVoicePingMs(null);
@@ -1116,6 +1186,64 @@ export function PulseWorkspace() {
     } else {
       setGoLiveModalOpen(true);
     }
+  }
+
+  async function handleToggleCamera() {
+    if (!roomRef.current) return;
+    const next = !localCamera;
+    const ok = await roomRef.current.setCameraEnabled(next);
+    if (!ok && next) {
+      toast("Não foi possível ligar a câmera. Verifique a permissão.", "error");
+    }
+  }
+
+  function handleTriggerSoundboard(clipId: SoundboardClipId) {
+    playSoundboardClip(clipId, audioSettings.uiSounds);
+    roomRef.current?.sendSoundboardClip(clipId);
+  }
+
+  async function handleTogglePinMessage(m: MessageDto) {
+    if (!activeTextChannelId) return;
+    const nextPinned = !m.pinned;
+    setMessages((prev) =>
+      prev.map((item) =>
+        item.id === m.id ? { ...item, pinned: nextPinned } : item
+      )
+    );
+    await fetch(`/api/channels/${activeTextChannelId}/messages`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ messageId: m.id, pinned: nextPinned }),
+    });
+  }
+
+  async function handleStartWatchParty(e: React.FormEvent) {
+    e.preventDefault();
+    if (!activeTextChannelId || !watchPartyUrl.trim()) return;
+    const res = await fetch(`/api/channels/${activeTextChannelId}/watch-party`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: watchPartyUrl.trim(), playing: true }),
+    });
+    if (res.ok) {
+      const data = (await res.json()) as { watchParty?: WatchPartyState | null };
+      if (data.watchParty) setWatchParty(data.watchParty);
+      setWatchPartyUrl("");
+      setWatchPartyOpen(false);
+      toast("Watch Party iniciada para todo o canal!", "success");
+    } else {
+      toast("Cole um link válido do YouTube.", "error");
+    }
+  }
+
+  async function handleStopWatchParty() {
+    if (!activeTextChannelId) return;
+    setWatchParty(null);
+    await fetch(`/api/channels/${activeTextChannelId}/watch-party`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ url: null }),
+    }).catch(() => undefined);
   }
 
   async function handleAttachChannelImage(file: File) {
@@ -2396,6 +2524,133 @@ export function PulseWorkspace() {
               />
             </div>
 
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setPinsOpen((v) => !v);
+                  setWatchPartyOpen(false);
+                }}
+                title="Mensagens fixadas"
+                aria-label="Mensagens fixadas"
+                className={`flex h-9 items-center gap-1 rounded-full border px-2.5 text-xs font-bold transition cursor-pointer ${
+                  pinsOpen
+                    ? "border-[#0066FF] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                    : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Pin className="h-3.5 w-3.5" />
+                {messages.filter((x) => x.pinned).length > 0 ? (
+                  <span className="font-mono-data text-[10px]">
+                    {messages.filter((x) => x.pinned).length}
+                  </span>
+                ) : null}
+              </button>
+              {pinsOpen ? (
+                <div className="absolute right-0 z-40 mt-2 w-80 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-3 shadow-2xl">
+                  <div className="mb-2 flex items-center justify-between">
+                    <span className="text-xs font-extrabold text-[var(--text-primary)]">
+                      Mensagens Fixadas
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setPinsOpen(false)}
+                      className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                  {messages.filter((x) => x.pinned).length === 0 ? (
+                    <p className="py-4 text-center text-xs text-[var(--text-muted)]">
+                      Nenhuma mensagem fixada neste canal ainda.
+                    </p>
+                  ) : (
+                    <div className="max-h-72 space-y-2 overflow-y-auto">
+                      {messages
+                        .filter((x) => x.pinned)
+                        .map((pm) => (
+                          <div
+                            key={pm.id}
+                            className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-2.5 text-xs"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-bold text-[var(--text-primary)]">
+                                {pm.authorName}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => void handleTogglePinMessage(pm)}
+                                className="text-[10px] font-bold text-[var(--text-muted)] hover:text-[#F83A3A] cursor-pointer"
+                              >
+                                Desafixar
+                              </button>
+                            </div>
+                            <p className="mt-1 line-clamp-3 text-[var(--text-secondary)]">
+                              {pm.content || "📷 Imagem"}
+                            </p>
+                          </div>
+                        ))}
+                    </div>
+                  )}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setWatchPartyOpen((v) => !v);
+                  setPinsOpen(false);
+                }}
+                title="Watch Party (Assistir YouTube junto com o squad)"
+                aria-label="Watch Party"
+                className={`flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-bold transition cursor-pointer ${
+                  watchParty || watchPartyOpen
+                    ? "border-[#F83A3A] bg-[#F83A3A]/15 text-[#F83A3A]"
+                    : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                <Tv className="h-3.5 w-3.5" />
+                <span className="hidden lg:inline">Watch Party</span>
+              </button>
+              {watchPartyOpen ? (
+                <form
+                  onSubmit={handleStartWatchParty}
+                  className="absolute right-0 z-40 mt-2 w-80 space-y-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-3 shadow-2xl"
+                >
+                  <p className="text-xs font-extrabold text-[var(--text-primary)]">
+                    Assistir Junto (YouTube)
+                  </p>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Cole um link do YouTube para abrir o player sincronizado para todos no canal.
+                  </p>
+                  <input
+                    type="url"
+                    value={watchPartyUrl}
+                    onChange={(e) => setWatchPartyUrl(e.target.value)}
+                    placeholder="https://www.youtube.com/watch?v=..."
+                    className="h-9 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-subtle)] px-3 text-xs text-[var(--text-primary)] focus:border-[#0066FF] focus:outline-none"
+                  />
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setWatchPartyOpen(false)}
+                      className="h-8 rounded-full px-3 text-xs font-bold text-[var(--text-muted)] cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                    <button
+                      type="submit"
+                      className="h-8 rounded-full bg-[#0066FF] px-4 text-xs font-bold text-white cursor-pointer"
+                    >
+                      Iniciar
+                    </button>
+                  </div>
+                </form>
+              ) : null}
+            </div>
+
             <button
               type="button"
               onClick={() => setViewMode("games")}
@@ -2434,10 +2689,44 @@ export function PulseWorkspace() {
             peerVolumes={peerVolumes}
             peerLocalMuted={peerLocalMuted}
             localScreen={localScreen}
+            localCamera={localCamera}
             onOpenGoLive={() => setGoLiveModalOpen(true)}
             onStopScreenShare={() => void handleToggleScreenShare()}
+            onToggleCamera={() => void handleToggleCamera()}
+            onTriggerSoundboard={handleTriggerSoundboard}
             onSelectPerson={setSelectedPersonId}
           />
+        ) : null}
+
+        {/* Watch Party (Assistir Junto sincronizado no canal) */}
+        {watchParty ? (
+          <section className="shrink-0 border-b border-[var(--border-subtle)] bg-black/90 px-4 py-3">
+            <div className="mx-auto max-w-2xl space-y-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-white">
+                  <Tv className="h-3.5 w-3.5 text-[#F83A3A]" />
+                  Watch Party · iniciado por {watchParty.startedBy}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleStopWatchParty()}
+                  className="inline-flex h-7 items-center gap-1 rounded-full bg-white/10 px-3 text-[11px] font-bold text-white hover:bg-[#F83A3A] cursor-pointer"
+                >
+                  <X className="h-3 w-3" />
+                  Encerrar
+                </button>
+              </div>
+              <div className="aspect-video w-full overflow-hidden rounded-2xl border border-white/15">
+                <iframe
+                  src={`https://www.youtube.com/embed/${watchParty.videoId}?autoplay=1`}
+                  title="Watch Party YouTube"
+                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                  allowFullScreen
+                  className="h-full w-full border-0"
+                />
+              </div>
+            </div>
+          </section>
         ) : null}
 
         {/* Feed de Mensagens (agrupadas estilo Discord + separador de data + busca) */}
@@ -2521,6 +2810,19 @@ export function PulseWorkspace() {
                       className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       <Reply className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void handleTogglePinMessage(m)}
+                      title={m.pinned ? "Desafixar mensagem" : "Fixar mensagem"}
+                      aria-label="Fixar mensagem"
+                      className={`flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--surface-subtle)] cursor-pointer ${
+                        m.pinned
+                          ? "text-amber-400"
+                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      }`}
+                    >
+                      <Pin className="h-3.5 w-3.5" />
                     </button>
                     {isMine ? (
                       <>
@@ -2642,9 +2944,10 @@ export function PulseWorkspace() {
                     ) : (
                       <>
                         {m.content ? (
-                          <p className="mt-0.5 text-sm leading-relaxed text-[var(--text-secondary)] whitespace-pre-wrap break-words">
-                            {renderMessageWithMentions(m.content, user.name)}
-                          </p>
+                          <RichMessageContent
+                            content={m.content}
+                            myName={user.name}
+                          />
                         ) : null}
                         {m.imageUrl ? (
                           <button
@@ -2863,6 +3166,34 @@ export function PulseWorkspace() {
           >
             <ImagePlus className="h-4 w-4" />
           </button>
+          <div className="relative">
+            <button
+              type="button"
+              onClick={() => setEmojiPickerOpen((v) => !v)}
+              title="Inserir emoji"
+              aria-label="Inserir emoji"
+              className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] text-[var(--text-secondary)] transition hover:border-[#0066FF] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <Smile className="h-4 w-4" />
+            </button>
+            {emojiPickerOpen ? (
+              <div className="absolute bottom-14 left-0 z-40 grid w-64 grid-cols-6 gap-1 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-2.5 shadow-2xl">
+                {EMOJI_PICKER_LIST.map((em) => (
+                  <button
+                    key={em}
+                    type="button"
+                    onClick={() => {
+                      setDraft((prev) => prev + em);
+                      setEmojiPickerOpen(false);
+                    }}
+                    className="flex h-9 w-9 items-center justify-center rounded-xl text-lg transition hover:bg-[var(--surface-subtle)] cursor-pointer"
+                  >
+                    {em}
+                  </button>
+                ))}
+              </div>
+            ) : null}
+          </div>
           <input
             type="text"
             value={draft}
@@ -2918,50 +3249,90 @@ export function PulseWorkspace() {
           </span>
         </div>
         <ul className="flex-1 space-y-1.5 overflow-y-auto p-3">
-          {members.map((m) => (
-            <li key={m.id}>
-              <button
-                type="button"
-                onClick={() => setSelectedPersonId(m.id)}
-                className="flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition hover:bg-[var(--surface-card)] cursor-pointer"
-              >
-                <div className="relative">
-                  <span
-                    className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-extrabold text-white"
-                    style={{ backgroundColor: m.avatarColor }}
-                  >
-                    {m.name.charAt(0).toUpperCase()}
-                  </span>
-                  <span
-                    className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-[var(--surface-subtle)] ${
-                      m.isOnline ? "bg-[#22C55E]" : "bg-[var(--text-muted)]"
-                    }`}
-                  />
-                </div>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <p className="truncate text-xs font-bold text-[var(--text-primary)]">
-                      {m.name}
-                    </p>
-                    {m.role === "owner" ? (
-                      <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9px] font-bold text-[var(--accent-text)]">
-                        DONO
+          {members.map((m) => {
+            const matchingGame = m.currentGame
+              ? games.find(
+                  (g) =>
+                    g.title.toLowerCase() === m.currentGame!.toLowerCase() ||
+                    m.currentGame!
+                      .toLowerCase()
+                      .includes(g.title.toLowerCase())
+                )
+              : null;
+            const statusDotClass = !m.isOnline
+              ? "bg-[var(--text-muted)]"
+              : m.presenceStatus === "dnd"
+                ? "bg-[#F83A3A]"
+                : m.presenceStatus === "idle"
+                  ? "bg-amber-400"
+                  : "bg-[#22C55E]";
+            return (
+              <li key={m.id} className="space-y-1">
+                <button
+                  type="button"
+                  onClick={() => setSelectedPersonId(m.id)}
+                  className="flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition hover:bg-[var(--surface-card)] cursor-pointer"
+                >
+                  <div className="relative shrink-0">
+                    {m.avatarUrl ? (
+                      <img
+                        src={m.avatarUrl}
+                        alt={m.name}
+                        className="h-8 w-8 rounded-full object-cover"
+                      />
+                    ) : (
+                      <span
+                        className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-extrabold text-white"
+                        style={{ backgroundColor: m.avatarColor }}
+                      >
+                        {m.name.charAt(0).toUpperCase()}
                       </span>
-                    ) : null}
+                    )}
+                    <span
+                      className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-[var(--surface-subtle)] ${statusDotClass}`}
+                    />
                   </div>
-                  {m.currentGame ? (
-                    <p className="truncate text-[10px] font-bold text-[var(--status-success-text)]">
-                      Jogando {m.currentGame}
-                    </p>
-                  ) : (
-                    <p className="text-[10px] text-[var(--text-muted)]">
-                      {m.isOnline ? "Online" : "Offline"}
-                    </p>
-                  )}
-                </div>
-              </button>
-            </li>
-          ))}
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-1.5">
+                      <p className="truncate text-xs font-bold text-[var(--text-primary)]">
+                        {m.name}
+                      </p>
+                      {m.role === "owner" ? (
+                        <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9px] font-bold text-[var(--accent-text)]">
+                          DONO
+                        </span>
+                      ) : null}
+                    </div>
+                    {m.currentGame ? (
+                      <p className="truncate text-[10px] font-bold text-[var(--status-success-text)]">
+                        Jogando {m.currentGame}
+                      </p>
+                    ) : (
+                      <p className="text-[10px] text-[var(--text-muted)]">
+                        {!m.isOnline
+                          ? "Offline"
+                          : m.presenceStatus === "dnd"
+                            ? "Não Perturbe"
+                            : m.presenceStatus === "idle"
+                              ? "Ausente"
+                              : "Online"}
+                      </p>
+                    )}
+                  </div>
+                </button>
+                {matchingGame && m.id !== user.id ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleLaunchGame(matchingGame)}
+                    className="ml-10 inline-flex h-6 items-center gap-1 rounded-full bg-[#0066FF]/15 px-2.5 text-[10px] font-extrabold text-[#4d94ff] transition hover:bg-[#0066FF] hover:text-white cursor-pointer"
+                  >
+                    <Play className="h-2.5 w-2.5 fill-current" />
+                    Entrar na partida
+                  </button>
+                ) : null}
+              </li>
+            );
+          })}
         </ul>
       </aside>
       ) : null}

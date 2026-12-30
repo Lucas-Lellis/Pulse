@@ -44,6 +44,7 @@ export async function GET(
       m.user_id,
       m.content,
       m.image_url,
+      m.pinned,
       m.game_launch_title,
       m.game_launch_uri,
       m.reply_to_id,
@@ -105,6 +106,7 @@ export async function GET(
           authorGame: (r.author_game as string | null) ?? null,
           content: r.content as string,
           imageUrl: (r.image_url as string | null) ?? null,
+          pinned: Boolean(r.pinned),
           gameLaunchTitle: (r.game_launch_title as string | null) ?? null,
           gameLaunchUri: (r.game_launch_uri as string | null) ?? null,
           replyToId,
@@ -313,4 +315,46 @@ export async function DELETE(
   `;
   publishTopic(`channel:${channelId}`, "delete", { id: messageId });
   return NextResponse.json({ ok: true }, { status: 200 });
+}
+
+export async function PUT(
+  req: Request,
+  context: { params: Promise<{ channelId: string }> }
+) {
+  const user = await getSessionUser();
+  if (!user) {
+    return NextResponse.json({ detail: "Não autenticado." }, { status: 401 });
+  }
+
+  const { channelId } = await context.params;
+  if (!(await assertChannelAccess(channelId, user.id))) {
+    return NextResponse.json({ detail: "Acesso negado." }, { status: 403 });
+  }
+
+  const body = (await req.json()) as { messageId?: string; pinned?: boolean };
+  const messageId = String(body.messageId ?? "").trim();
+  if (!messageId) {
+    return NextResponse.json(
+      { detail: "messageId obrigatório." },
+      { status: 400 }
+    );
+  }
+
+  const sql = getSql();
+  const [updated] = await sql`
+    UPDATE pulse_messages
+    SET pinned = ${Boolean(body.pinned)}
+    WHERE id = ${messageId}::uuid AND channel_id = ${channelId}::uuid
+    RETURNING id, pinned
+  `;
+  if (!updated) {
+    return NextResponse.json(
+      { detail: "Mensagem não encontrada." },
+      { status: 404 }
+    );
+  }
+
+  const payload = { id: updated.id as string, pinned: Boolean(updated.pinned) };
+  publishTopic(`channel:${channelId}`, "pin", payload);
+  return NextResponse.json(payload, { status: 200 });
 }

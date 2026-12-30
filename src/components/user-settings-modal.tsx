@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import {
+  Bell,
+  Camera,
   Check,
   Download,
   ExternalLink,
@@ -24,7 +26,8 @@ import {
   formatKeyCode,
   type PulseAudioSettings,
 } from "@/lib/audio-settings";
-import type { PulseUser } from "@/lib/types";
+import { compressImageFile } from "@/lib/image-utils";
+import type { PresenceStatus, PulseUser } from "@/lib/types";
 
 interface UserSettingsModalProps {
   open: boolean;
@@ -70,6 +73,15 @@ export function UserSettingsModal({
   const [tab, setTab] = useState<SettingsTab>("profile");
   const [name, setName] = useState(user.name);
   const [avatarColor, setAvatarColor] = useState(user.avatarColor);
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(
+    user.avatarUrl ?? null
+  );
+  const [bio, setBio] = useState(user.bio ?? "");
+  const [presenceStatus, setPresenceStatus] = useState<PresenceStatus>(
+    user.presenceStatus ?? "online"
+  );
+  const [notifPerm, setNotifPerm] = useState<string>("default");
+  const avatarInputRef = useRef<HTMLInputElement | null>(null);
   const [savingProfile, setSavingProfile] = useState(false);
   const [profileSaved, setProfileSaved] = useState(false);
   const [profileError, setProfileError] = useState("");
@@ -89,8 +101,14 @@ export function UserSettingsModal({
     if (!open) return;
     setName(user.name);
     setAvatarColor(user.avatarColor);
+    setAvatarUrl(user.avatarUrl ?? null);
+    setBio(user.bio ?? "");
+    setPresenceStatus(user.presenceStatus ?? "online");
     setProfileError("");
     setProfileSaved(false);
+    if (typeof Notification !== "undefined") {
+      setNotifPerm(Notification.permission);
+    }
   }, [open, user]);
 
   async function refreshDevices() {
@@ -210,7 +228,13 @@ export function UserSettingsModal({
       const res = await fetch("/api/auth/me", {
         method: "PATCH",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: name.trim(), avatarColor }),
+        body: JSON.stringify({
+          name: name.trim(),
+          avatarColor,
+          avatarUrl,
+          bio: bio.trim() || null,
+          presenceStatus,
+        }),
       });
       const data = (await res.json()) as { user?: PulseUser; detail?: string };
       if (!res.ok || !data.user) {
@@ -310,22 +334,155 @@ export function UserSettingsModal({
           <div className="flex-1 overflow-y-auto p-5">
             {tab === "profile" ? (
               <form onSubmit={handleSaveProfile} className="space-y-5">
-                <div className="flex items-center gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-4">
-                  <span
-                    className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl font-display text-xl font-extrabold text-white shadow-lg"
-                    style={{ backgroundColor: avatarColor }}
-                  >
-                    {(name || user.name).charAt(0).toUpperCase()}
-                  </span>
-                  <div className="min-w-0">
-                    <p className="font-display truncate text-base font-extrabold text-[var(--text-primary)]">
-                      {name || user.name}
-                    </p>
-                    <p className="truncate text-xs text-[var(--text-muted)]">
-                      {user.email}
-                    </p>
+                <div className="flex flex-wrap items-center justify-between gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] p-4">
+                  <div className="flex items-center gap-3.5">
+                    {avatarUrl ? (
+                      <img
+                        src={avatarUrl}
+                        alt={name || user.name}
+                        className="h-14 w-14 shrink-0 rounded-2xl object-cover shadow-lg"
+                      />
+                    ) : (
+                      <span
+                        className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl font-display text-xl font-extrabold text-white shadow-lg"
+                        style={{ backgroundColor: avatarColor }}
+                      >
+                        {(name || user.name).charAt(0).toUpperCase()}
+                      </span>
+                    )}
+                    <div className="min-w-0">
+                      <p className="font-display truncate text-base font-extrabold text-[var(--text-primary)]">
+                        {name || user.name}
+                      </p>
+                      <p className="truncate text-xs text-[var(--text-muted)]">
+                        {user.email}
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <input
+                      ref={avatarInputRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        if (file) {
+                          try {
+                            const compressed = await compressImageFile(file, 320, 0.85);
+                            setAvatarUrl(compressed);
+                          } catch {
+                            // noop
+                          }
+                        }
+                        e.target.value = "";
+                      }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => avatarInputRef.current?.click()}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)] px-3 text-[11px] font-bold text-[var(--text-primary)] hover:border-[#0066FF] cursor-pointer"
+                    >
+                      <Camera className="h-3.5 w-3.5" />
+                      Foto
+                    </button>
+                    {user.steamAvatarUrl ? (
+                      <button
+                        type="button"
+                        onClick={() => setAvatarUrl(user.steamAvatarUrl ?? null)}
+                        className="inline-flex h-8 items-center gap-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)] px-3 text-[11px] font-bold text-sky-400 hover:border-sky-400 cursor-pointer"
+                      >
+                        Usar Steam
+                      </button>
+                    ) : null}
+                    {avatarUrl ? (
+                      <button
+                        type="button"
+                        onClick={() => setAvatarUrl(null)}
+                        className="inline-flex h-8 items-center rounded-full px-2.5 text-[11px] font-bold text-[var(--text-muted)] hover:text-[#F83A3A] cursor-pointer"
+                      >
+                        Remover
+                      </button>
+                    ) : null}
                   </div>
                 </div>
+
+                {/* Status Manual */}
+                <div className="space-y-2">
+                  <label className="text-xs font-bold text-[var(--text-secondary)]">
+                    Status de presença
+                  </label>
+                  <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
+                    {(
+                      [
+                        { id: "online", label: "Online", dot: "bg-[#22C55E]" },
+                        { id: "idle", label: "Ausente", dot: "bg-amber-400" },
+                        { id: "dnd", label: "Não Perturbe", dot: "bg-[#F83A3A]" },
+                        { id: "invisible", label: "Invisível", dot: "bg-zinc-500" },
+                      ] as const
+                    ).map((st) => (
+                      <button
+                        key={st.id}
+                        type="button"
+                        onClick={() => setPresenceStatus(st.id)}
+                        className={`flex h-9 items-center justify-center gap-1.5 rounded-xl border text-xs font-bold transition cursor-pointer ${
+                          presenceStatus === st.id
+                            ? "border-[#0066FF] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                            : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        <span className={`h-2 w-2 rounded-full ${st.dot}`} />
+                        {st.label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                <div className="space-y-1.5">
+                  <label className="text-xs font-bold text-[var(--text-secondary)]">
+                    Bio / Sobre você
+                  </label>
+                  <input
+                    type="text"
+                    value={bio}
+                    onChange={(e) => setBio(e.target.value)}
+                    maxLength={180}
+                    placeholder="Ex: Main Geralt · Jogando todo dia depois das 20h"
+                    className="h-10 w-full rounded-xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-3.5 text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[#0066FF] focus:outline-none"
+                  />
+                </div>
+
+                {/* Notificações nativas do navegador */}
+                {typeof Notification !== "undefined" ? (
+                  <div className="flex items-center justify-between gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-4 py-3">
+                    <div className="flex items-center gap-2.5">
+                      <Bell className="h-4 w-4 text-[var(--accent-text)]" />
+                      <div>
+                        <p className="text-xs font-bold text-[var(--text-primary)]">
+                          Notificações do navegador
+                        </p>
+                        <p className="text-[11px] text-[var(--text-muted)]">
+                          Avisos de @menções e DMs quando a aba estiver minimizada.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={notifPerm === "granted"}
+                      onClick={async () => {
+                        const res = await Notification.requestPermission();
+                        setNotifPerm(res);
+                      }}
+                      className={`h-8 shrink-0 rounded-full px-3 text-xs font-bold cursor-pointer ${
+                        notifPerm === "granted"
+                          ? "bg-[#22C55E]/15 text-[#22C55E]"
+                          : "bg-[#0066FF] text-white hover:bg-[#1a75ff]"
+                      }`}
+                    >
+                      {notifPerm === "granted" ? "Ativadas ✓" : "Ativar"}
+                    </button>
+                  </div>
+                ) : null}
 
                 <div className="space-y-1.5">
                   <label className="text-xs font-bold text-[var(--text-secondary)]">
