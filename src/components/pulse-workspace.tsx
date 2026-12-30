@@ -340,6 +340,16 @@ export function PulseWorkspace() {
   const messagesCacheRef = useRef<Map<string, MessageDto[]>>(new Map());
   const voiceOpIdRef = useRef(0);
   const activeVoiceChannelIdRef = useRef<string | null>(null);
+  const activeServerIdRef = useRef<string | null>(null);
+  const activeTextChannelIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeServerIdRef.current = activeServerId;
+  }, [activeServerId]);
+
+  useEffect(() => {
+    activeTextChannelIdRef.current = activeTextChannelId;
+  }, [activeTextChannelId]);
 
   // Modais Servidor / Canal + Drawer Mobile
   const [serverModalOpen, setServerModalOpen] = useState(false);
@@ -485,22 +495,26 @@ export function PulseWorkspace() {
   const loadServerState = useCallback(
     async (serverId: string) => {
       const entry = await fetchServerData(serverId);
-      if (!entry) return;
+      if (!entry || activeServerIdRef.current !== serverId) return;
       setChannels(entry.channels);
       setMembers(entry.members);
       setVoiceParticipants(reconcileSelfVoice(entry.voiceParticipants));
       const firstText = entry.channels.find((c) => c.type === "text");
-      setActiveTextChannelId((prev) =>
-        prev && entry.channels.some((c) => c.id === prev && c.type === "text")
-          ? prev
-          : firstText?.id ?? null
-      );
+      setActiveTextChannelId((prev) => {
+        const next =
+          prev && entry.channels.some((c) => c.id === prev && c.type === "text")
+            ? prev
+            : firstText?.id ?? null;
+        activeTextChannelIdRef.current = next;
+        return next;
+      });
     },
     [fetchServerData, reconcileSelfVoice]
   );
 
-  // Troca instantânea (0ms) de servidor usando cache em memória
+  // Troca instantânea (0ms) de servidor usando cache em memória (sem vazamento de dados do servidor anterior)
   const handleSelectServer = useCallback((serverId: string) => {
+    activeServerIdRef.current = serverId;
     setActiveServerId(serverId);
     setViewMode("server");
     setMobileMenuOpen(false);
@@ -511,16 +525,20 @@ export function PulseWorkspace() {
     if (cached) {
       setChannels(cached.channels);
       setMembers(cached.members);
-      setVoiceParticipants(cached.voiceParticipants);
+      setVoiceParticipants(reconcileSelfVoice(cached.voiceParticipants));
       const firstText = cached.channels.find((c) => c.type === "text");
       const nextTextId = firstText?.id ?? null;
+      activeTextChannelIdRef.current = nextTextId;
       setActiveTextChannelId(nextTextId);
-      if (nextTextId) {
-        const cachedMsgs = messagesCacheRef.current.get(nextTextId);
-        if (cachedMsgs) setMessages(cachedMsgs);
-      }
+      setMessages(
+        nextTextId ? (messagesCacheRef.current.get(nextTextId) ?? []) : []
+      );
+    } else {
+      activeTextChannelIdRef.current = null;
+      setActiveTextChannelId(null);
+      setMessages([]);
     }
-  }, []);
+  }, [reconcileSelfVoice]);
 
   useEffect(() => {
     if (!activeServerId) return;
@@ -531,7 +549,7 @@ export function PulseWorkspace() {
     return () => window.clearInterval(id);
   }, [activeServerId, loadServerState]);
 
-  // 3. Carrega mensagens do canal de texto ativo (com cache 0ms + polling 2s)
+  // 3. Carrega mensagens do canal de texto ativo (com cache 0ms + guarda contra respostas atrasadas)
   const fetchChannelMessages = useCallback(async (channelId: string) => {
     const res = await fetch(`/api/channels/${channelId}/messages`, {
       cache: "no-store",
@@ -546,17 +564,19 @@ export function PulseWorkspace() {
   const loadMessages = useCallback(
     async (channelId: string) => {
       const list = await fetchChannelMessages(channelId);
-      if (list) setMessages(list);
+      if (list && activeTextChannelIdRef.current === channelId) {
+        setMessages(list);
+      }
     },
     [fetchChannelMessages]
   );
 
   const handleSelectTextChannel = useCallback((channelId: string) => {
+    activeTextChannelIdRef.current = channelId;
     setActiveTextChannelId(channelId);
     setMobileMenuOpen(false);
     setReplyingTo(null);
-    const cached = messagesCacheRef.current.get(channelId);
-    if (cached) setMessages(cached);
+    setMessages(messagesCacheRef.current.get(channelId) ?? []);
   }, []);
 
   useEffect(() => {
