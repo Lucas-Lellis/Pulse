@@ -417,6 +417,10 @@ export function PulseWorkspace() {
       Boolean((window.navigator as Navigator & { standalone?: boolean }).standalone);
     setIsInstalledPwa(standalone);
 
+    if (new URLSearchParams(window.location.search).get("install") === "1" && !standalone) {
+      setInstallHelpOpen(true);
+    }
+
     const onBeforeInstall = (e: Event) => {
       e.preventDefault();
       setInstallPromptEvent(
@@ -2260,17 +2264,6 @@ export function PulseWorkspace() {
           >
             <Ghost className="h-4 w-4" />
           </a>
-          {!isInstalledPwa ? (
-            <button
-              type="button"
-              onClick={() => void handleInstallPulseApp()}
-              title="Instalar app Pulse (Desktop / Celular)"
-              aria-label="Instalar app Pulse"
-              className="flex h-10 w-10 items-center justify-center rounded-full border border-[#0066FF]/60 bg-[#0066FF]/15 text-[#4d94ff] shadow-[0_6px_16px_-4px_rgba(0,102,255,0.45)] transition hover:bg-[#0066FF] hover:text-white cursor-pointer"
-            >
-              <Download className="h-4 w-4" />
-            </button>
-          ) : null}
           <button
             type="button"
             onClick={() => setUserSettingsOpen(true)}
