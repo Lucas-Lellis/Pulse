@@ -2328,18 +2328,18 @@ export function PulseWorkspace() {
       ) : !activeServer ? (
         /* Tela inicial limpa quando o usuário ainda não está em nenhum servidor */
         <main className="flex flex-1 flex-col items-center justify-center p-6 text-center">
-          <div className="impact-card max-w-md space-y-5 p-8">
+          <div className="impact-card max-w-sm space-y-4 p-6">
             <img
               src="/icon.svg?v=1"
               alt="Pulse"
-              className="mx-auto h-14 w-14 rounded-2xl shadow-[0_10px_24px_-6px_rgba(0,102,255,0.55)]"
+              className="mx-auto h-13 w-13 rounded-2xl shadow-[0_10px_24px_-6px_rgba(0,102,255,0.55)]"
             />
             <div>
-              <h1 className="font-display text-2xl font-extrabold text-[var(--text-primary)]">
-                Bem-vindo ao Pulse, {user.name.split(" ")[0]}
+              <h1 className="font-display text-2xl font-extrabold tracking-[-0.025em] text-[var(--text-primary)]">
+                Olá, {user.name.split(" ")[0]}
               </h1>
-              <p className="mt-1.5 text-sm text-[var(--text-muted)]">
-                Crie um servidor para seu grupo, entre usando um código de convite ou abra sua biblioteca de jogos.
+              <p className="mt-1 text-xs leading-relaxed text-[var(--text-muted)]">
+                Crie um servidor, entre com convite ou abra sua biblioteca de jogos.
               </p>
             </div>
             <div className="grid gap-2.5">
