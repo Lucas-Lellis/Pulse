@@ -13,6 +13,7 @@ import {
   ExternalLink,
   FileText,
   Gamepad2,
+  Ghost,
   GripVertical,
   Hash,
   HeadphoneOff,
@@ -397,6 +398,7 @@ export function PulseWorkspace() {
   const [editChannelRoleId, setEditChannelRoleId] = useState<string>("");
   const [globalSearchOpen, setGlobalSearchOpen] = useState(false);
   const [textCatOpen, setTextCatOpen] = useState(true);
+  const [serversLoaded, setServersLoaded] = useState(false);
   const [voiceCatOpen, setVoiceCatOpen] = useState(true);
   const [lastReadByChannel, setLastReadByChannel] = useState<Record<string, number>>({});
   const [installPromptEvent, setInstallPromptEvent] = useState<{
@@ -713,23 +715,27 @@ export function PulseWorkspace() {
 
   // 1. Carrega servidores e biblioteca de jogos
   const loadServers = useCallback(async () => {
-    const [srvRes, gamesRes] = await Promise.all([
-      fetch("/api/servers", { cache: "no-store" }),
-      fetch("/api/games", { cache: "no-store" }),
-    ]);
-    if (srvRes.ok) {
-      const d = (await srvRes.json()) as { servers?: ServerDto[] };
-      const list = d.servers ?? [];
-      setServers(list);
-      if (list.length > 0) {
-        setActiveServerId((prev) =>
-          prev && list.some((s) => s.id === prev) ? prev : list[0].id
-        );
+    try {
+      const [srvRes, gamesRes] = await Promise.all([
+        fetch("/api/servers", { cache: "no-store" }),
+        fetch("/api/games", { cache: "no-store" }),
+      ]);
+      if (srvRes.ok) {
+        const d = (await srvRes.json()) as { servers?: ServerDto[] };
+        const list = d.servers ?? [];
+        setServers(list);
+        if (list.length > 0) {
+          setActiveServerId((prev) =>
+            prev && list.some((s) => s.id === prev) ? prev : list[0].id
+          );
+        }
       }
-    }
-    if (gamesRes.ok) {
-      const d = (await gamesRes.json()) as { games?: GameShortcutDto[] };
-      setGames(d.games ?? []);
+      if (gamesRes.ok) {
+        const d = (await gamesRes.json()) as { games?: GameShortcutDto[] };
+        setGames(d.games ?? []);
+      }
+    } finally {
+      setServersLoaded(true);
     }
   }, []);
 
@@ -2246,6 +2252,14 @@ export function PulseWorkspace() {
         </div>
 
         <div className="flex flex-col items-center gap-2">
+          <a
+            href="https://ghost-hub-three.vercel.app"
+            title="Voltar para o Ghost-Hub"
+            aria-label="Voltar para o Ghost-Hub"
+            className="flex h-10 w-10 items-center justify-center rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-secondary)] transition hover:border-[#0066FF] hover:bg-[#0066FF]/15 hover:text-[#4d94ff]"
+          >
+            <Ghost className="h-4 w-4" />
+          </a>
           {!isInstalledPwa ? (
             <button
               type="button"
@@ -2305,6 +2319,19 @@ export function PulseWorkspace() {
           onImportSteam={handleImportSteamGames}
           importingSteam={importingSteam}
         />
+      ) : !serversLoaded ? (
+        <main className="flex flex-1 items-center justify-center p-6">
+          <div className="flex flex-col items-center gap-3 text-center">
+            <img
+              src="/icon.svg?v=1"
+              alt="Pulse"
+              className="h-12 w-12 animate-pulse rounded-2xl shadow-[0_10px_24px_-6px_rgba(0,102,255,0.45)]"
+            />
+            <p className="text-xs font-semibold text-[var(--text-muted)]">
+              Carregando seus servidores...
+            </p>
+          </div>
+        </main>
       ) : !activeServer ? (
         /* Tela inicial limpa quando o usuário ainda não está em nenhum servidor */
         <main className="flex flex-1 flex-col items-center justify-center p-6 text-center">

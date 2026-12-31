@@ -1,7 +1,15 @@
 import crypto from "crypto";
+import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
-import { attachSessionCookie, hashPassword } from "@/lib/server/auth";
+import {
+  attachSessionCookie,
+  hashPassword,
+  SESSION_COOKIE_NAME,
+  verifySessionToken,
+} from "@/lib/server/auth";
 import { getSql } from "@/lib/server/db";
+
+const GHOST_EMAIL_COOKIE = "pulse_ghost_email";
 
 export const dynamic = "force-dynamic";
 
@@ -54,6 +62,18 @@ export async function GET(req: Request) {
     return NextResponse.redirect(new URL("/", req.url));
   }
 
+  // Fast-path sem consulta ao banco: se já existe sessão válida para o mesmo e-mail, redireciona na hora (~10ms)
+  const cookieStore = await cookies();
+  const existingSession = cookieStore.get(SESSION_COOKIE_NAME)?.value;
+  const existingGhostEmail = cookieStore.get(GHOST_EMAIL_COOKIE)?.value;
+  if (
+    existingSession &&
+    existingGhostEmail === claims.email &&
+    verifySessionToken(existingSession)
+  ) {
+    return NextResponse.redirect(new URL(safeNext, req.url));
+  }
+
   try {
     const sql = getSql();
     const existing = await sql`
@@ -73,6 +93,13 @@ export async function GET(req: Request) {
 
     const res = NextResponse.redirect(new URL(safeNext, req.url));
     attachSessionCookie(res, userId, req);
+    res.cookies.set(GHOST_EMAIL_COOKIE, claims.email, {
+      httpOnly: true,
+      sameSite: "lax",
+      secure: process.env.NODE_ENV === "production",
+      path: "/",
+      maxAge: 60 * 60 * 24 * 30,
+    });
     return res;
   } catch (err) {
     console.error("Pulse /api/auth/sso error:", err);
