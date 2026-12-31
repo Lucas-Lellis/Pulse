@@ -69,6 +69,8 @@ export default function RootLayout({
       className={`${barlow.variable} ${jetbrainsMono.variable}`}
     >
       <head>
+        <link rel="preconnect" href="https://ghost-hub-three.vercel.app" />
+        <link rel="prefetch" href="https://ghost-hub-three.vercel.app" />
         <script dangerouslySetInnerHTML={{ __html: THEME_SCRIPT }} />
       </head>
       <body className="font-sans antialiased">
