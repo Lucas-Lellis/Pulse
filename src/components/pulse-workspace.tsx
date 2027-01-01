@@ -21,10 +21,12 @@ import {
   ImagePlus,
   Lock,
   LogOut,
+  Maximize2,
   Menu,
   MessageSquare,
   Mic,
   MicOff,
+  Minimize2,
   Monitor,
   MonitorOff,
   Paperclip,
@@ -55,7 +57,10 @@ import {
 import { FriendsDmView } from "@/components/friends-dm-view";
 import { GameHubView } from "@/components/game-hub-view";
 import { usePulse } from "@/components/pulse-providers";
-import { QuickSwitcherModal } from "@/components/quick-switcher-modal";
+import {
+  QuickSwitcherModal,
+  type CrossServerChannelItem,
+} from "@/components/quick-switcher-modal";
 import { RichMessageContent } from "@/components/rich-message-content";
 import { ScreenShareModal } from "@/components/screen-share-modal";
 import { ServerSearchModal } from "@/components/server-search-modal";
@@ -139,16 +144,56 @@ function renderMessageWithMentions(content: string, myName: string) {
   });
 }
 
+function detectWatchPartyPlatform(rawUrl: string): {
+  label: "YouTube" | "Twitch" | "Vimeo" | "Vídeo MP4" | "Web";
+  badgeClass: string;
+} {
+  const lower = rawUrl.trim().toLowerCase();
+  if (lower.includes("youtube.com") || lower.includes("youtu.be")) {
+    return {
+      label: "YouTube",
+      badgeClass:
+        "border border-[#F83A3A]/35 bg-[#F83A3A]/15 text-[#fb7185]",
+    };
+  }
+  if (lower.includes("twitch.tv")) {
+    return {
+      label: "Twitch",
+      badgeClass:
+        "border border-purple-400/35 bg-purple-500/15 text-purple-300",
+    };
+  }
+  if (lower.includes("vimeo.com")) {
+    return {
+      label: "Vimeo",
+      badgeClass:
+        "border border-sky-400/35 bg-sky-500/15 text-sky-300",
+    };
+  }
+  if (/\.(mp4|webm|mov|m4v)(\?|#|$)/i.test(lower)) {
+    return {
+      label: "Vídeo MP4",
+      badgeClass:
+        "border border-[#22C55E]/35 bg-[#22C55E]/15 text-[#4ade80]",
+    };
+  }
+  return {
+    label: "Web",
+    badgeClass:
+      "border border-[#0066FF]/35 bg-[#0066FF]/15 text-[#60a5fa]",
+  };
+}
+
 function SpeakingBars({ active }: { active: boolean }) {
   if (!active) return null;
   return (
     <span
-      className="inline-flex h-3.5 items-end gap-[2px]"
+      className="inline-flex h-3.5 items-end gap-[2.5px]"
       aria-label="Falando"
     >
-      <span className="h-2 w-[2.5px] animate-pulse rounded-full bg-[#22C55E]" />
-      <span className="h-3.5 w-[2.5px] animate-bounce rounded-full bg-[#4ade80]" />
-      <span className="h-2.5 w-[2.5px] animate-pulse rounded-full bg-[#22C55E]" />
+      <span className="animate-eq-1 h-2 w-[2.5px] rounded-full bg-[#22C55E]" />
+      <span className="animate-eq-2 h-3.5 w-[2.5px] rounded-full bg-[#4ade80]" />
+      <span className="animate-eq-3 h-2.5 w-[2.5px] rounded-full bg-[#22C55E]" />
     </span>
   );
 }
@@ -380,10 +425,14 @@ export function PulseWorkspace() {
   const [emojiPickerOpen, setEmojiPickerOpen] = useState(false);
   const [watchParty, setWatchParty] = useState<WatchPartyState | null>(null);
   const [watchPartyOpen, setWatchPartyOpen] = useState(false);
+  const [watchPartyTheaterMode, setWatchPartyTheaterMode] = useState(false);
+  const [watchPartyTheaterQueueOpen, setWatchPartyTheaterQueueOpen] = useState(false);
+  const [copiedWatchLinkId, setCopiedWatchLinkId] = useState<string | null>(null);
   const [watchPartyUrl, setWatchPartyUrl] = useState("");
   const [watchPartyQueue, setWatchPartyQueue] = useState<Array<{ id: string; url: string; label: string }>>([]);
   const [watchPartyBusy, setWatchPartyBusy] = useState(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
+  const [allServerChannels, setAllServerChannels] = useState<CrossServerChannelItem[]>([]);
   const [eventsModalOpen, setEventsModalOpen] = useState(false);
   const [pollModalOpen, setPollModalOpen] = useState(false);
   const [pollQuestion, setPollQuestion] = useState("");
@@ -774,6 +823,44 @@ export function PulseWorkspace() {
     serverCacheRef.current.set(serverId, entry);
     return entry;
   }, []);
+
+  // Carrega canais de todos os servidores para busca instantânea no Quick Switcher
+  useEffect(() => {
+    if (!quickSwitcherOpen || servers.length === 0) return;
+    let cancelled = false;
+
+    const rebuildList = () => {
+      const collected: CrossServerChannelItem[] = [];
+      for (const srv of servers) {
+        const cached = serverCacheRef.current.get(srv.id);
+        if (cached) {
+          for (const ch of cached.channels) {
+            collected.push({
+              serverId: srv.id,
+              serverName: srv.name,
+              channel: ch,
+            });
+          }
+        }
+      }
+      if (!cancelled) setAllServerChannels(collected);
+    };
+
+    rebuildList();
+
+    const missing = servers.filter((srv) => !serverCacheRef.current.has(srv.id));
+    if (missing.length > 0) {
+      void Promise.all(
+        missing.map((srv) => fetchServerData(srv.id).catch(() => null))
+      ).then(() => {
+        if (!cancelled) rebuildList();
+      });
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [quickSwitcherOpen, servers, fetchServerData]);
 
   const reconcileSelfVoice = useCallback(
     (list: VoiceParticipantDto[]): VoiceParticipantDto[] => {
@@ -1588,6 +1675,21 @@ export function PulseWorkspace() {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ url: null }),
     }).catch(() => undefined);
+  }
+
+  function handleCopyWatchLink(id: string, url: string) {
+    if (!url) return;
+    navigator.clipboard
+      ?.writeText(url)
+      .then(() => {
+        setCopiedWatchLinkId(id);
+        window.setTimeout(() => {
+          setCopiedWatchLinkId((curr) => (curr === id ? null : curr));
+        }, 1800);
+      })
+      .catch(() => {
+        toast("Não foi possível copiar o link.", "error");
+      });
   }
 
   async function handleAttachChannelImage(file: File) {
@@ -2697,9 +2799,9 @@ export function PulseWorkspace() {
                               >
                                 <span className="flex items-center gap-1.5 truncate">
                                   <span
-                                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-[9px] font-extrabold text-white transition-all ${
+                                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full text-xs font-extrabold text-white transition-all duration-200 ${
                                       isSpeaking
-                                        ? "ring-2 ring-[#22C55E] shadow-[0_0_10px_rgba(34,197,94,0.8)]"
+                                        ? "speaking-ring-active ring-2 ring-[#22C55E]"
                                         : ""
                                     }`}
                                     style={{ backgroundColor: p.avatarColor }}
@@ -2779,16 +2881,30 @@ export function PulseWorkspace() {
                   {voicePingMs !== null ? (
                     <span
                       title={`Latência da chamada (${voiceEngineMode.toUpperCase()})`}
-                      className={`inline-flex shrink-0 items-center gap-0.5 font-mono-data text-[10px] font-bold ${
+                      className={`inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 font-mono-data text-xs font-bold ${
                         voiceQuality === "poor"
-                          ? "text-[#F83A3A]"
+                          ? "bg-[#F83A3A]/15 text-[#F83A3A]"
                           : voiceQuality === "good"
-                            ? "text-amber-400"
-                            : "text-[#22C55E]"
+                            ? "bg-[#FFB74A]/15 text-[#FFB74A]"
+                            : "bg-[#22C55E]/15 text-[#22C55E]"
                       }`}
                     >
-                      <Signal className="h-3 w-3" />
-                      {voicePingMs}ms
+                      <span className="inline-flex h-2.5 items-end gap-[1.5px]" aria-hidden="true">
+                        <span className="h-1 w-[2px] rounded-full bg-current" />
+                        <span
+                          className={`h-1.5 w-[2px] rounded-full bg-current ${
+                            voiceQuality === "poor" ? "opacity-30" : ""
+                          }`}
+                        />
+                        <span
+                          className={`h-2.5 w-[2px] rounded-full bg-current ${
+                            voiceQuality === "poor" || voiceQuality === "good"
+                              ? "opacity-30"
+                              : ""
+                          }`}
+                        />
+                      </span>
+                      <span>{voicePingMs}ms</span>
                     </span>
                   ) : null}
                 </div>
@@ -2955,11 +3071,15 @@ export function PulseWorkspace() {
             <button
               type="button"
               onClick={() => setQuickSwitcherOpen(true)}
-              title="Quick Switcher (Ctrl+K)"
-              className="hidden h-9 items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 text-xs font-bold text-[var(--text-muted)] hover:border-[#0066FF] hover:text-[var(--text-primary)] md:inline-flex cursor-pointer"
+              title="Quick Switcher (Ctrl+K / ⌘K)"
+              aria-label="Abrir Quick Switcher"
+              className="inline-flex h-9 items-center gap-2 rounded-full border border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-3 text-xs font-bold text-[var(--text-secondary)] transition hover:border-[#0066FF] hover:text-[var(--text-primary)] cursor-pointer"
             >
-              <Search className="h-3.5 w-3.5" />
-              <span className="font-mono-data text-[10px]">Ctrl+K</span>
+              <Search className="h-3.5 w-3.5 text-[var(--accent-text)]" />
+              <span className="hidden sm:inline">Ir rápido</span>
+              <span className="hidden rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-0.5 font-mono-data text-xs text-[var(--text-muted)] md:inline">
+                Ctrl+K
+              </span>
             </button>
 
             <button
@@ -3170,32 +3290,114 @@ export function PulseWorkspace() {
         {/* Tela Dedicada de Cinema — Watch Party (colar links, fila e player em tela cheia) */}
         {watchPartyOpen ? (
           <div
-            className="fixed inset-0 z-50 flex flex-col bg-[#07090E]/96 backdrop-blur-xl"
+            className="fixed inset-0 z-50 flex flex-col bg-[#090B0E]/96 backdrop-blur-xl"
             role="dialog"
             aria-modal="true"
             aria-label="Watch Party — Cinema do Squad"
           >
             {/* Topo da tela Watch Party */}
-            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-black/50 px-4 py-3 sm:px-6">
-              <div className="flex items-center gap-2.5">
-                <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#F83A3A]/15 text-[#F83A3A]">
+            <header
+              className={`flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-[#090B0E]/85 transition-all ${
+                watchPartyTheaterMode ? "px-4 py-2 sm:px-5" : "px-4 py-3 sm:px-6"
+              }`}
+            >
+              <div className="flex min-w-0 items-center gap-2.5">
+                <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-[#F83A3A]/15 text-[#F83A3A]">
                   <Tv className="h-4 w-4" />
                 </span>
-                <div>
-                  <h2 className="font-display text-base font-extrabold tracking-[-0.02em] text-white">
-                    Watch Party · Cinema do Squad
-                  </h2>
-                  <p className="text-[11px] text-slate-400">
-                    {watchParty
-                      ? `Passando agora (${watchParty.title || watchParty.provider}) · iniciado por ${watchParty.startedBy}`
-                      : "Cole links do YouTube, Twitch, Vimeo, MP4 ou qualquer URL para assistir junto no canal"}
-                  </p>
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="font-display text-base font-extrabold tracking-[-0.02em] text-white">
+                      Watch Party · Cinema do Squad
+                    </h2>
+                    {watchParty ? (() => {
+                      const activePlatform = detectWatchPartyPlatform(
+                        watchParty.rawUrl || watchParty.embedUrl || ""
+                      );
+                      return (
+                        <span
+                          className={`inline-flex items-center rounded-full px-2.5 py-0.5 text-xs font-bold ${activePlatform.badgeClass}`}
+                        >
+                          {activePlatform.label}
+                        </span>
+                      );
+                    })() : null}
+                  </div>
+                  {!watchPartyTheaterMode ? (
+                    <p className="truncate text-xs text-slate-400">
+                      {watchParty
+                        ? `Passando agora (${watchParty.title || watchParty.provider}) · iniciado por ${watchParty.startedBy}`
+                        : "Cole links do YouTube, Twitch, Vimeo, MP4 ou qualquer URL para assistir junto no canal"}
+                    </p>
+                  ) : null}
                 </div>
               </div>
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                {watchPartyTheaterMode ? (
+                  <button
+                    type="button"
+                    onClick={() => setWatchPartyTheaterQueueOpen((v) => !v)}
+                    className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-bold transition cursor-pointer ${
+                      watchPartyTheaterQueueOpen
+                        ? "border-[#0066FF] bg-[#0066FF]/20 text-white"
+                        : "border-white/15 bg-white/5 text-slate-200 hover:bg-white/10"
+                    }`}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    <span>Fila ({watchPartyQueue.length})</span>
+                  </button>
+                ) : null}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWatchPartyTheaterMode((v) => !v);
+                    setWatchPartyTheaterQueueOpen(false);
+                  }}
+                  title={
+                    watchPartyTheaterMode
+                      ? "Sair do Modo Teatro"
+                      : "Ativar Modo Teatro (expandir player)"
+                  }
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-full border px-3.5 text-xs font-bold transition cursor-pointer ${
+                    watchPartyTheaterMode
+                      ? "border-[#0066FF] bg-[#0066FF] text-white shadow-[0_6px_18px_-6px_rgba(0,102,255,0.75)]"
+                      : "border-white/15 bg-white/5 text-slate-200 hover:border-[#0066FF] hover:text-white"
+                  }`}
+                >
+                  {watchPartyTheaterMode ? (
+                    <Minimize2 className="h-3.5 w-3.5" />
+                  ) : (
+                    <Maximize2 className="h-3.5 w-3.5" />
+                  )}
+                  <span>{watchPartyTheaterMode ? "Sair do Teatro" : "Modo Teatro"}</span>
+                </button>
+
                 {watchParty ? (
                   <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        handleCopyWatchLink(
+                          "active-watch-party",
+                          watchParty.rawUrl
+                        )
+                      }
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3.5 text-xs font-bold text-slate-200 transition hover:bg-white/10 cursor-pointer"
+                    >
+                      {copiedWatchLinkId === "active-watch-party" ? (
+                        <>
+                          <Check className="h-3.5 w-3.5 text-[#22C55E]" />
+                          <span className="text-[#4ade80]">Copiado!</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="h-3.5 w-3.5" />
+                          <span>Copiar link</span>
+                        </>
+                      )}
+                    </button>
                     <a
                       href={watchParty.rawUrl}
                       target="_blank"
@@ -3203,7 +3405,7 @@ export function PulseWorkspace() {
                       className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3.5 text-xs font-bold text-slate-200 hover:bg-white/10"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
-                      Abrir link
+                      <span>Abrir link</span>
                     </a>
                     <button
                       type="button"
@@ -3216,7 +3418,11 @@ export function PulseWorkspace() {
                 ) : null}
                 <button
                   type="button"
-                  onClick={() => setWatchPartyOpen(false)}
+                  onClick={() => {
+                    setWatchPartyOpen(false);
+                    setWatchPartyTheaterMode(false);
+                    setWatchPartyTheaterQueueOpen(false);
+                  }}
                   className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-4 text-xs font-bold text-white hover:bg-white/20 cursor-pointer"
                 >
                   <X className="h-3.5 w-3.5" />
@@ -3226,25 +3432,37 @@ export function PulseWorkspace() {
             </header>
 
             {/* Corpo: Barra de Links + Player + Fila */}
-            <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-6">
-              {/* Barra de colar links */}
+            <div
+              className={`relative mx-auto flex w-full flex-1 flex-col overflow-y-auto transition-all ${
+                watchPartyTheaterMode
+                  ? "max-w-none gap-2.5 p-3 sm:p-4"
+                  : "max-w-6xl gap-4 p-4 sm:p-6"
+              }`}
+            >
+              {/* Barra de colar links (sempre acessível; compacta no Modo Teatro) */}
               <form
                 onSubmit={handleStartWatchParty}
-                className="flex flex-col gap-2 rounded-2xl border border-white/10 bg-white/[0.04] p-3 sm:flex-row sm:items-center"
+                className={`flex flex-col gap-2 rounded-2xl border border-white/10 bg-[#12161D]/90 sm:flex-row sm:items-center ${
+                  watchPartyTheaterMode ? "mx-auto w-full max-w-5xl p-2" : "p-3"
+                }`}
               >
                 <input
                   type="text"
                   value={watchPartyUrl}
                   onChange={(e) => setWatchPartyUrl(e.target.value)}
                   placeholder="Cole um link (YouTube, Twitch, Vimeo, MP4 ou https://...)"
-                  className="h-11 flex-1 rounded-xl border border-white/15 bg-black/50 px-3.5 text-sm text-white placeholder:text-slate-500 focus:border-[#0066FF] focus:outline-none"
+                  className={`flex-1 rounded-full border border-white/15 bg-[#090B0E]/80 px-4 text-sm text-white placeholder:text-slate-500 focus:border-[#0066FF] focus:outline-none ${
+                    watchPartyTheaterMode ? "h-10" : "h-11"
+                  }`}
                 />
                 <div className="flex shrink-0 items-center gap-2">
                   <button
                     type="button"
                     disabled={!watchPartyUrl.trim()}
                     onClick={handleAddToWatchQueue}
-                    className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-4 text-xs font-bold text-slate-200 transition hover:bg-white/12 disabled:opacity-40 cursor-pointer"
+                    className={`inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-4 text-xs font-bold text-slate-200 transition hover:bg-white/12 disabled:opacity-40 cursor-pointer ${
+                      watchPartyTheaterMode ? "h-10" : "h-11"
+                    }`}
                   >
                     <Plus className="h-4 w-4" />
                     Na fila
@@ -3252,7 +3470,9 @@ export function PulseWorkspace() {
                   <button
                     type="submit"
                     disabled={watchPartyBusy || !watchPartyUrl.trim()}
-                    className="inline-flex h-11 items-center gap-1.5 rounded-xl bg-[#0066FF] px-5 text-xs font-extrabold text-white shadow-[0_8px_20px_-6px_rgba(0,102,255,0.65)] transition hover:bg-[#1a75ff] disabled:opacity-50 cursor-pointer"
+                    className={`inline-flex items-center gap-1.5 rounded-full bg-[#0066FF] px-5 text-xs font-extrabold text-white shadow-[0_8px_20px_-6px_rgba(0,102,255,0.65)] transition hover:bg-[#1a75ff] disabled:opacity-50 cursor-pointer ${
+                      watchPartyTheaterMode ? "h-10" : "h-11"
+                    }`}
                   >
                     <Play className="h-3.5 w-3.5 fill-current" />
                     {watchPartyBusy ? "Abrindo..." : "Assistir agora"}
@@ -3260,11 +3480,23 @@ export function PulseWorkspace() {
                 </div>
               </form>
 
-              <div className="grid flex-1 gap-4 lg:grid-cols-[1fr_280px]">
+              <div
+                className={`grid flex-1 gap-4 ${
+                  watchPartyTheaterMode
+                    ? "grid-cols-1"
+                    : "lg:grid-cols-[1fr_320px]"
+                }`}
+              >
                 {/* Player Principal 16:9 */}
-                <div className="flex flex-col justify-center">
+                <div className="flex flex-col items-center justify-center">
                   {watchParty ? (
-                    <div className="aspect-video w-full overflow-hidden rounded-3xl border border-white/15 bg-black shadow-2xl">
+                    <div
+                      className={`w-full overflow-hidden border border-white/15 bg-black shadow-2xl transition-all ${
+                        watchPartyTheaterMode
+                          ? "h-[calc(100dvh-168px)] min-h-[380px] rounded-2xl"
+                          : "aspect-video rounded-3xl"
+                      }`}
+                    >
                       {watchParty.provider === "video" ? (
                         <video
                           key={watchParty.embedUrl}
@@ -3290,7 +3522,7 @@ export function PulseWorkspace() {
                       )}
                     </div>
                   ) : (
-                    <div className="flex aspect-video w-full flex-col items-center justify-center rounded-3xl border border-dashed border-white/15 bg-white/[0.02] p-8 text-center">
+                    <div className="flex aspect-video w-full max-w-4xl flex-col items-center justify-center rounded-3xl border border-dashed border-white/15 bg-[#12161D]/60 p-8 text-center">
                       <Tv className="h-12 w-12 text-slate-600" />
                       <h3 className="font-display mt-3 text-lg font-extrabold text-white">
                         Nenhum link tocando ainda
@@ -3303,68 +3535,141 @@ export function PulseWorkspace() {
                   )}
                 </div>
 
-                {/* Fila de Links */}
-                <aside className="flex flex-col rounded-3xl border border-white/10 bg-white/[0.03] p-4">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs font-extrabold tracking-[0.1em] text-slate-300 uppercase">
-                      Fila de links ({watchPartyQueue.length})
-                    </p>
-                    {watchPartyQueue.length > 0 ? (
-                      <button
-                        type="button"
-                        onClick={() => setWatchPartyQueue([])}
-                        className="text-[11px] font-semibold text-slate-400 hover:text-rose-400 cursor-pointer"
-                      >
-                        Limpar
-                      </button>
-                    ) : null}
-                  </div>
-
-                  {watchPartyQueue.length === 0 ? (
-                    <p className="mt-4 text-xs leading-relaxed text-slate-500">
-                      Use o botão <strong className="text-slate-300">+ Na fila</strong> para montar uma lista de vídeos e trocar com 1 clique.
-                    </p>
-                  ) : (
-                    <div className="mt-3 space-y-2 overflow-y-auto">
-                      {watchPartyQueue.map((item, idx) => (
-                        <div
-                          key={item.id}
-                          className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/40 p-2.5"
-                        >
+                {/* Fila de Links (normal à direita, ou gaveta flutuante no Modo Teatro) */}
+                {!watchPartyTheaterMode || watchPartyTheaterQueueOpen ? (
+                  <aside
+                    className={`flex flex-col rounded-3xl border border-white/10 bg-[#12161D]/95 p-4 ${
+                      watchPartyTheaterMode
+                        ? "animate-msg-in fixed top-16 right-4 bottom-4 z-50 w-80 shadow-[0_24px_80px_-16px_rgba(0,0,0,0.9)] backdrop-blur-xl"
+                        : ""
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-extrabold tracking-[0.08em] text-slate-200 uppercase">
+                        Fila de links ({watchPartyQueue.length})
+                      </p>
+                      <div className="flex items-center gap-2">
+                        {watchPartyQueue.length > 0 ? (
                           <button
                             type="button"
-                            onClick={() => {
-                              void launchWatchPartyLink(item.url);
-                              setWatchPartyQueue((prev) =>
-                                prev.filter((q) => q.id !== item.id)
-                              );
-                            }}
-                            className="min-w-0 flex-1 text-left cursor-pointer"
+                            onClick={() => setWatchPartyQueue([])}
+                            className="text-xs font-semibold text-slate-400 hover:text-rose-400 cursor-pointer"
                           >
-                            <p className="truncate text-xs font-bold text-white hover:text-sky-300">
-                              {idx + 1}. {item.label}
-                            </p>
-                            <p className="truncate text-[10px] text-slate-500">
-                              Clique para reproduzir agora
-                            </p>
+                            Limpar
                           </button>
+                        ) : null}
+                        {watchPartyTheaterMode ? (
                           <button
                             type="button"
-                            onClick={() =>
-                              setWatchPartyQueue((prev) =>
-                                prev.filter((q) => q.id !== item.id)
-                              )
-                            }
-                            aria-label="Remover da fila"
-                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-rose-400 cursor-pointer"
+                            onClick={() => setWatchPartyTheaterQueueOpen(false)}
+                            aria-label="Fechar fila"
+                            className="flex h-7 w-7 items-center justify-center rounded-full text-slate-400 hover:bg-white/10 hover:text-white cursor-pointer"
                           >
                             <X className="h-3.5 w-3.5" />
                           </button>
-                        </div>
-                      ))}
+                        ) : null}
+                      </div>
                     </div>
-                  )}
-                </aside>
+
+                    {watchPartyQueue.length === 0 ? (
+                      <p className="mt-4 text-xs leading-relaxed text-slate-400">
+                        Use o botão <strong className="text-slate-200">+ Na fila</strong> para montar uma lista de vídeos e trocar com 1 clique.
+                      </p>
+                    ) : (
+                      <div className="mt-3 space-y-2 overflow-y-auto pr-0.5">
+                        {watchPartyQueue.map((item, idx) => {
+                          const platform = detectWatchPartyPlatform(item.url);
+                          const isCopied = copiedWatchLinkId === item.id;
+                          return (
+                            <div
+                              key={item.id}
+                              className="rounded-2xl border border-white/10 bg-[#090B0E]/80 p-3 transition hover:border-white/20"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void launchWatchPartyLink(item.url);
+                                    setWatchPartyQueue((prev) =>
+                                      prev.filter((q) => q.id !== item.id)
+                                    );
+                                  }}
+                                  className="min-w-0 flex-1 text-left cursor-pointer"
+                                >
+                                  <div className="mb-1.5 flex items-center gap-1.5">
+                                    <span className="font-mono-data text-xs font-bold text-slate-500">
+                                      #{idx + 1}
+                                    </span>
+                                    <span
+                                      className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-bold ${platform.badgeClass}`}
+                                    >
+                                      {platform.label}
+                                    </span>
+                                  </div>
+                                  <p className="truncate text-xs font-bold text-white hover:text-sky-300">
+                                    {item.label}
+                                  </p>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setWatchPartyQueue((prev) =>
+                                      prev.filter((q) => q.id !== item.id)
+                                    )
+                                  }
+                                  aria-label="Remover da fila"
+                                  title="Remover da fila"
+                                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-slate-400 hover:bg-white/10 hover:text-rose-400 cursor-pointer"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+
+                              <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-white/10 pt-2">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    void launchWatchPartyLink(item.url);
+                                    setWatchPartyQueue((prev) =>
+                                      prev.filter((q) => q.id !== item.id)
+                                    );
+                                  }}
+                                  className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0066FF]/20 px-2.5 text-xs font-bold text-[#60a5fa] transition hover:bg-[#0066FF] hover:text-white cursor-pointer"
+                                >
+                                  <Play className="h-3 w-3 fill-current" />
+                                  <span>Tocar</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleCopyWatchLink(item.id, item.url)
+                                  }
+                                  className={`inline-flex h-7 items-center gap-1 rounded-full border px-2.5 text-xs font-bold transition cursor-pointer ${
+                                    isCopied
+                                      ? "border-[#22C55E]/40 bg-[#22C55E]/15 text-[#4ade80]"
+                                      : "border-white/10 bg-white/5 text-slate-300 hover:border-white/25 hover:text-white"
+                                  }`}
+                                >
+                                  {isCopied ? (
+                                    <>
+                                      <Check className="h-3 w-3" />
+                                      <span>Copiado!</span>
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Copy className="h-3 w-3" />
+                                      <span>Copiar link</span>
+                                    </>
+                                  )}
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </aside>
+                ) : null}
               </div>
             </div>
           </div>
@@ -3421,7 +3726,7 @@ export function PulseWorkspace() {
                     </div>
                   ) : null}
                   <div
-                    className={`group relative -mx-2 flex items-start gap-3 rounded-2xl px-2.5 transition-colors hover:bg-[var(--surface-subtle)]/75 ${
+                    className={`animate-msg-in group relative -mx-2 flex items-start gap-3 rounded-2xl px-2.5 transition-colors hover:bg-[var(--surface-subtle)]/75 ${
                       isGrouped ? "py-0.5" : "mt-2 py-1.5"
                     } ${
                       doesMessageMentionUser(m.content, user.name)
@@ -3429,15 +3734,15 @@ export function PulseWorkspace() {
                         : ""
                     }`}
                   >
-                  {/* Barra de Ações Rápidas no Hover (estilo Discord) */}
-                  <div className="pointer-events-none absolute -top-3 right-2 z-10 flex items-center gap-0.5 rounded-full border border-[var(--border-strong)] bg-[var(--surface-card)] px-1.5 py-0.5 opacity-0 shadow-lg transition-opacity group-hover:pointer-events-auto group-hover:opacity-100">
+                  {/* Barra de Ações Rápidas no Hover (floating glass pill) */}
+                  <div className="glass-pill-bar pointer-events-none absolute -top-3.5 right-2 z-10 flex translate-y-1 items-center gap-0.5 rounded-full px-1.5 py-0.5 opacity-0 transition-all duration-150 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100">
                     {QUICK_REACTIONS.map((emoji) => (
                       <button
                         key={emoji}
                         type="button"
                         onClick={() => void handleToggleReaction(m.id, emoji)}
                         title={`Reagir com ${emoji}`}
-                        className="flex h-7 w-7 items-center justify-center rounded-full text-xs transition hover:bg-[var(--surface-subtle)] active:scale-90 cursor-pointer"
+                        className="flex h-7 w-7 items-center justify-center rounded-full text-xs transition hover:scale-110 hover:bg-[var(--surface-subtle)] active:scale-95 cursor-pointer"
                       >
                         {emoji}
                       </button>
@@ -3448,7 +3753,7 @@ export function PulseWorkspace() {
                       onClick={() => setReplyingTo(m)}
                       title="Responder"
                       aria-label="Responder mensagem"
-                      className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+                      className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
                     >
                       <Reply className="h-3.5 w-3.5" />
                     </button>
@@ -3457,7 +3762,7 @@ export function PulseWorkspace() {
                       onClick={() => void handleTogglePinMessage(m)}
                       title={m.pinned ? "Desafixar mensagem" : "Fixar mensagem"}
                       aria-label="Fixar mensagem"
-                      className={`flex h-7 w-7 items-center justify-center rounded-full hover:bg-[var(--surface-subtle)] cursor-pointer ${
+                      className={`flex h-7 w-7 items-center justify-center rounded-full transition hover:bg-[var(--surface-subtle)] cursor-pointer ${
                         m.pinned
                           ? "text-amber-400"
                           : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
@@ -3475,7 +3780,7 @@ export function PulseWorkspace() {
                           }}
                           title="Editar mensagem"
                           aria-label="Editar mensagem"
-                          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+                          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
                         >
                           <Pencil className="h-3.5 w-3.5" />
                         </button>
@@ -3484,7 +3789,7 @@ export function PulseWorkspace() {
                           onClick={() => void handleDeleteMessage(m.id)}
                           title="Excluir mensagem"
                           aria-label="Excluir mensagem"
-                          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger-text)] cursor-pointer"
+                          className="flex h-7 w-7 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger-text)] cursor-pointer"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -3493,7 +3798,7 @@ export function PulseWorkspace() {
                   </div>
 
                   {isGrouped ? (
-                    <span className="mt-1 w-9 shrink-0 text-right font-mono-data text-[9px] text-[var(--text-muted)] opacity-0 group-hover:opacity-100">
+                    <span className="mt-0.5 w-9 shrink-0 text-right font-mono-data text-xs text-[var(--text-muted)] opacity-0 transition-opacity group-hover:opacity-100">
                       {new Intl.DateTimeFormat("pt-BR", {
                         hour: "2-digit",
                         minute: "2-digit",
@@ -3511,7 +3816,7 @@ export function PulseWorkspace() {
                   <div className="min-w-0 flex-1">
                     {/* Citação de resposta */}
                     {m.replyTo ? (
-                      <div className="mb-1 flex items-center gap-1.5 rounded-lg border-l-2 border-[#0066FF] bg-[var(--surface-card)]/70 px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                      <div className="mb-1 flex items-center gap-1.5 rounded-lg border-l-2 border-[#0066FF] bg-[var(--surface-card)]/70 px-2 py-0.5 text-xs text-[var(--text-muted)]">
                         <Reply className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />
                         <span className="font-bold text-[var(--text-secondary)]">
                           {m.replyTo.authorName}:
@@ -3526,18 +3831,18 @@ export function PulseWorkspace() {
                           {m.authorName}
                         </span>
                         {m.authorGame ? (
-                          <span className="rounded-full bg-[var(--status-success-soft)] px-2 py-0.5 text-[10px] font-bold text-[var(--status-success-text)]">
+                          <span className="rounded-full bg-[var(--status-success-soft)] px-2 py-0.5 text-xs font-bold text-[var(--status-success-text)]">
                             Jogando {m.authorGame}
                           </span>
                         ) : null}
-                        <span className="font-mono-data text-[10px] text-[var(--text-muted)]">
+                        <span className="font-mono-data text-xs text-[var(--text-muted)]">
                           {new Intl.DateTimeFormat("pt-BR", {
                             hour: "2-digit",
                             minute: "2-digit",
                           }).format(msgDate)}
                         </span>
                         {m.editedAt ? (
-                          <span className="text-[10px] text-[var(--text-muted)]">
+                          <span className="text-xs text-[var(--text-muted)]">
                             (editado)
                           </span>
                         ) : null}
@@ -4977,13 +5282,33 @@ export function PulseWorkspace() {
       <QuickSwitcherModal
         open={quickSwitcherOpen}
         onClose={() => setQuickSwitcherOpen(false)}
+        activeServerId={activeServerId}
         servers={servers}
         channels={channels}
+        allServerChannels={allServerChannels}
         members={members}
         games={games}
+        watchParty={watchParty}
         onSelectServer={handleSelectServer}
-        onSelectTextChannel={handleSelectTextChannel}
-        onJoinVoice={(chId) => void handleJoinVoice(chId)}
+        onSelectTextChannel={(chId, srvId) => {
+          if (srvId && srvId !== activeServerId) {
+            handleSelectServer(srvId);
+          }
+          setViewMode("server");
+          handleSelectTextChannel(chId);
+        }}
+        onJoinVoice={(chId, srvId) => {
+          if (srvId && srvId !== activeServerId) {
+            handleSelectServer(srvId);
+          }
+          setViewMode("server");
+          void handleJoinVoice(chId);
+        }}
+        onOpenWatchParty={() => {
+          setViewMode("server");
+          setPinsOpen(false);
+          setWatchPartyOpen(true);
+        }}
         onSelectMember={(uid) => setSelectedPersonId(uid)}
         onLaunchGame={(g) => void handleLaunchGame(g)}
         onOpenHome={() => setViewMode("home")}

@@ -32,12 +32,12 @@ function SpeakingBars({ active }: { active: boolean }) {
   if (!active) return null;
   return (
     <span
-      className="inline-flex h-3.5 items-end gap-[2px]"
+      className="inline-flex h-3.5 items-end gap-[2.5px]"
       aria-label="Falando"
     >
-      <span className="h-2 w-[2.5px] animate-pulse rounded-full bg-[#22C55E]" />
-      <span className="h-3.5 w-[2.5px] animate-bounce rounded-full bg-[#4ade80]" />
-      <span className="h-2.5 w-[2.5px] animate-pulse rounded-full bg-[#22C55E]" />
+      <span className="animate-eq-1 h-2 w-[2.5px] rounded-full bg-[#22C55E]" />
+      <span className="animate-eq-2 h-3.5 w-[2.5px] rounded-full bg-[#4ade80]" />
+      <span className="animate-eq-3 h-2.5 w-[2.5px] rounded-full bg-[#22C55E]" />
     </span>
   );
 }
@@ -442,16 +442,16 @@ export function VoiceStagePanel({
                   type="button"
                   onClick={() => onSelectPerson(p.userId)}
                   title="Clique para ajustar volume (0–200%), mutar ou mover"
-                  className={`flex items-center gap-2.5 rounded-2xl border p-2 text-left text-xs font-bold transition-all cursor-pointer ${
+                  className={`flex items-center gap-2.5 rounded-2xl border p-2 text-left text-xs font-bold transition-all duration-200 cursor-pointer ${
                     isSpeaking
-                      ? "border-[#22C55E] bg-[#22C55E]/15 text-[var(--text-primary)] shadow-[0_0_18px_-4px_rgba(34,197,94,0.6)]"
+                      ? "border-[#22C55E]/70 bg-[#22C55E]/12 text-[var(--text-primary)] shadow-[0_0_20px_-4px_rgba(34,197,94,0.55)]"
                       : "border-[var(--border-subtle)] bg-[var(--surface-card)] text-[var(--text-primary)] hover:border-[#0066FF]"
                   }`}
                 >
                   <span
-                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-extrabold text-white transition-all ${
+                    className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-full text-xs font-extrabold text-white transition-all duration-200 ${
                       isSpeaking
-                        ? "ring-2 ring-[#22C55E] ring-offset-2 ring-offset-[var(--surface-card)]"
+                        ? "speaking-ring-active ring-2 ring-[#22C55E] ring-offset-2 ring-offset-[var(--surface-card)]"
                         : ""
                     }`}
                     style={{ backgroundColor: p.avatarColor }}
@@ -460,17 +460,17 @@ export function VoiceStagePanel({
                   </span>
 
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1">
+                    <div className="flex items-center gap-1.5">
                       <span className="truncate">{p.name}</span>
                       {peerVolumes[p.userId] !== undefined &&
                       peerVolumes[p.userId] !== 100 ? (
-                        <span className="font-mono-data text-[9px] text-[var(--accent-text)]">
+                        <span className="font-mono-data text-xs text-[var(--accent-text)]">
                           {peerVolumes[p.userId]}%
                         </span>
                       ) : null}
                     </div>
                     <p
-                      className={`truncate text-[10px] font-bold ${
+                      className={`truncate text-xs font-semibold ${
                         isSpeaking
                           ? "text-[#4ade80]"
                           : p.muted
