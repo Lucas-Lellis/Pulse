@@ -137,13 +137,13 @@ function renderInline(text: string, myName: string): ReactNode[] {
       out.push(<SpoilerSpan key={key++} text={token.slice(2, -2)} />);
     } else if (token.startsWith("**") && token.endsWith("**")) {
       out.push(
-        <strong key={key++} className="font-extrabold text-[var(--text-primary)]">
+        <strong key={key++} className="font-bold text-[var(--text-primary)]">
           {token.slice(2, -2)}
         </strong>
       );
     } else if (token.startsWith("*") && token.endsWith("*")) {
       out.push(
-        <em key={key++} className="italic">
+        <em key={key++} className="italic text-[var(--text-primary)]/90">
           {token.slice(1, -1)}
         </em>
       );
@@ -151,22 +151,26 @@ function renderInline(text: string, myName: string): ReactNode[] {
       out.push(
         <code
           key={key++}
-          className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-card)] px-1.5 py-0.5 font-mono-data text-xs text-sky-300"
+          className="rounded-md border border-[var(--border-strong)] bg-[#0b0e14] px-1.5 py-0.5 font-mono-data text-xs text-[#7dd3fc]"
         >
           {token.slice(1, -1)}
         </code>
       );
     } else if (token.startsWith("http://") || token.startsWith("https://")) {
+      const cleanUrl = token.replace(/[),.;!?]+$/, "");
+      const trailing = token.slice(cleanUrl.length);
       out.push(
-        <a
-          key={key++}
-          href={token}
-          target="_blank"
-          rel="noreferrer"
-          className="text-[#4d94ff] underline decoration-[#4d94ff]/40 underline-offset-2 hover:text-[#80b3ff]"
-        >
-          {token}
-        </a>
+        <span key={key++}>
+          <a
+            href={cleanUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-[#4d94ff] underline decoration-[#0066FF]/50 underline-offset-2 transition-colors hover:text-[#80b3ff] hover:decoration-[#80b3ff]"
+          >
+            {cleanUrl}
+          </a>
+          {trailing}
+        </span>
       );
     } else if (token.startsWith("@")) {
       const isMe = doesTokenMentionUser(token, myName);
@@ -261,7 +265,7 @@ export function RichMessageContent({
                   />
                   <div className="flex min-w-0 flex-1 flex-col justify-between p-3">
                     <div>
-                      <p className="text-[10px] font-extrabold tracking-wider text-sky-300 uppercase">
+                      <p className="text-xs font-extrabold tracking-wider text-sky-300 uppercase">
                         Steam Store
                       </p>
                       <p className="truncate font-display text-sm font-extrabold">
@@ -271,7 +275,7 @@ export function RichMessageContent({
                     <div className="flex items-center gap-2">
                       <a
                         href={`steam://rungameid/${em.id}`}
-                        className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0066FF] px-3 text-[11px] font-bold text-white hover:bg-[#1a75ff]"
+                        className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0066FF] px-3 text-xs font-bold text-white hover:bg-[#1a75ff]"
                       >
                         <Play className="h-3 w-3 fill-current" />
                         Jogar
@@ -279,8 +283,8 @@ export function RichMessageContent({
                       <a
                         href={em.url}
                         target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex h-7 items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2.5 text-[11px] font-bold text-white hover:bg-white/20"
+                        rel="noopener noreferrer"
+                        className="inline-flex h-7 items-center gap-1 rounded-full border border-white/15 bg-white/10 px-2.5 text-xs font-bold text-white hover:bg-white/20"
                       >
                         Loja
                         <ExternalLink className="h-3 w-3" />
@@ -313,14 +317,14 @@ export function RichMessageContent({
                 key={`tw-${em.id}`}
                 href={em.url}
                 target="_blank"
-                rel="noreferrer"
+                rel="noopener noreferrer"
                 className="inline-flex max-w-sm items-center gap-3 rounded-2xl border border-purple-500/35 bg-purple-950/35 px-4 py-3 text-white transition hover:border-purple-400"
               >
                 <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-purple-600">
                   <Tv className="h-4 w-4" />
                 </span>
                 <div className="min-w-0 flex-1">
-                  <p className="text-[10px] font-extrabold tracking-wider text-purple-300 uppercase">
+                  <p className="text-xs font-extrabold tracking-wider text-purple-300 uppercase">
                     Twitch Live
                   </p>
                   <p className="truncate text-sm font-bold">{em.id}</p>

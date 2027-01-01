@@ -419,6 +419,8 @@ export function PulseWorkspace() {
   const [editingContent, setEditingContent] = useState("");
   const [draftImage, setDraftImage] = useState<string | null>(null);
   const [lightboxImage, setLightboxImage] = useState<string | null>(null);
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
+  const composerTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const [typingPeers, setTypingPeers] = useState<Record<string, string>>({});
   const [sseLive, setSseLive] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
@@ -553,6 +555,18 @@ export function PulseWorkspace() {
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  // Fechar Lightbox de imagem com Esc
+  useEffect(() => {
+    if (!lightboxImage) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setLightboxImage(null);
+      }
+    };
+    window.addEventListener("keydown", onEsc);
+    return () => window.removeEventListener("keydown", onEsc);
+  }, [lightboxImage]);
 
   // Voz & Tela (Engine Híbrido LiveKit SFU + WebRTC P2P HD + Ping + Push-to-Talk + Webcam)
   const roomRef = useRef<VoiceSessionController | null>(null);
@@ -1692,6 +1706,21 @@ export function PulseWorkspace() {
       });
   }
 
+  function handleCopyMessage(id: string, content: string) {
+    if (!content) return;
+    navigator.clipboard
+      ?.writeText(content)
+      .then(() => {
+        setCopiedMessageId(id);
+        window.setTimeout(() => {
+          setCopiedMessageId((curr) => (curr === id ? null : curr));
+        }, 1800);
+      })
+      .catch(() => {
+        toast("Não foi possível copiar a mensagem.", "error");
+      });
+  }
+
   async function handleAttachChannelImage(file: File) {
     try {
       const compressed = await compressImageFile(file);
@@ -1712,8 +1741,8 @@ export function PulseWorkspace() {
   }
 
   // Enviar mensagem (otimista 0ms + suporte a imagem/print + arquivo + resposta/quote)
-  async function handleSendMessage(e: React.FormEvent) {
-    e.preventDefault();
+  async function handleSendMessage(e?: React.FormEvent) {
+    e?.preventDefault();
     if (
       !user ||
       !activeTextChannelId ||
@@ -1758,6 +1787,9 @@ export function PulseWorkspace() {
       return next;
     });
     setDraft("");
+    if (composerTextareaRef.current) {
+      composerTextareaRef.current.style.height = "auto";
+    }
     setDraftImage(null);
     setDraftAttachment(null);
     setReplyingTo(null);
@@ -3735,7 +3767,13 @@ export function PulseWorkspace() {
                     }`}
                   >
                   {/* Barra de Ações Rápidas no Hover (floating glass pill) */}
-                  <div className="glass-pill-bar pointer-events-none absolute -top-3.5 right-2 z-10 flex translate-y-1 items-center gap-0.5 rounded-full px-1.5 py-0.5 opacity-0 transition-all duration-150 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100">
+                  <div
+                    className={`glass-pill-bar absolute -top-3.5 right-2 z-10 flex items-center gap-0.5 rounded-full px-1.5 py-0.5 transition-all duration-150 ${
+                      copiedMessageId === m.id
+                        ? "pointer-events-auto translate-y-0 opacity-100"
+                        : "pointer-events-none translate-y-1 opacity-0 group-hover:pointer-events-auto group-hover:translate-y-0 group-hover:opacity-100"
+                    }`}
+                  >
                     {QUICK_REACTIONS.map((emoji) => (
                       <button
                         key={emoji}
@@ -3748,6 +3786,32 @@ export function PulseWorkspace() {
                       </button>
                     ))}
                     <div className="mx-0.5 h-4 w-px bg-[var(--border-subtle)]" />
+                    {m.content ? (
+                      <button
+                        type="button"
+                        onClick={() => handleCopyMessage(m.id, m.content)}
+                        title={
+                          copiedMessageId === m.id
+                            ? "Copiado!"
+                            : "Copiar texto"
+                        }
+                        aria-label="Copiar texto da mensagem"
+                        className={`flex h-7 items-center justify-center gap-1 rounded-full transition cursor-pointer ${
+                          copiedMessageId === m.id
+                            ? "bg-[var(--status-success-soft)] px-2 text-xs font-semibold text-[#22C55E]"
+                            : "w-7 text-[var(--text-muted)] hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)]"
+                        }`}
+                      >
+                        {copiedMessageId === m.id ? (
+                          <>
+                            <Check className="h-3.5 w-3.5 shrink-0" />
+                            <span>Copiado!</span>
+                          </>
+                        ) : (
+                          <Copy className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       onClick={() => setReplyingTo(m)}
@@ -3816,12 +3880,14 @@ export function PulseWorkspace() {
                   <div className="min-w-0 flex-1">
                     {/* Citação de resposta */}
                     {m.replyTo ? (
-                      <div className="mb-1 flex items-center gap-1.5 rounded-lg border-l-2 border-[#0066FF] bg-[var(--surface-card)]/70 px-2 py-0.5 text-xs text-[var(--text-muted)]">
-                        <Reply className="h-3 w-3 shrink-0 text-[var(--accent-text)]" />
-                        <span className="font-bold text-[var(--text-secondary)]">
-                          {m.replyTo.authorName}:
+                      <div className="mb-1.5 flex items-center gap-2 rounded-xl border border-[var(--border-subtle)] border-l-2 border-l-[#0066FF] bg-[var(--surface-card)]/85 px-2.5 py-1 text-xs text-[var(--text-muted)]">
+                        <Reply className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                        <span className="shrink-0 font-bold text-[var(--text-primary)]">
+                          {m.replyTo.authorName}
                         </span>
-                        <span className="truncate">{m.replyTo.content}</span>
+                        <span className="truncate text-[var(--text-secondary)]">
+                          {m.replyTo.content}
+                        </span>
                       </div>
                     ) : null}
 
@@ -3899,13 +3965,18 @@ export function PulseWorkspace() {
                           <button
                             type="button"
                             onClick={() => setLightboxImage(m.imageUrl!)}
-                            className="mt-2 block overflow-hidden rounded-xl border border-[var(--border-subtle)] cursor-pointer"
+                            aria-label="Abrir imagem em tela cheia"
+                            className="group/img relative mt-2 block overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[#090B0E]/60 transition hover:border-[#0066FF]/60 cursor-pointer"
                           >
                             <img
                               src={m.imageUrl}
                               alt="Imagem anexada"
-                              className="max-h-80 max-w-full object-contain"
+                              className="max-h-80 max-w-full object-contain transition-transform duration-200 group-hover/img:scale-[1.015]"
                             />
+                            <span className="pointer-events-none absolute right-2.5 bottom-2.5 inline-flex items-center gap-1.5 rounded-full border border-white/15 bg-[#090B0E]/80 px-2.5 py-1 text-xs font-semibold text-white opacity-0 backdrop-blur-md transition-opacity duration-150 group-hover/img:opacity-100">
+                              <Maximize2 className="h-3.5 w-3.5" />
+                              Ampliar
+                            </span>
                           </button>
                         ) : null}
                         {m.attachmentUrl && m.attachmentName ? (
@@ -4042,21 +4113,21 @@ export function PulseWorkspace() {
 
         {/* Barra de Resposta (quando respondendo alguém) */}
         {replyingTo ? (
-          <div className="flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] bg-[var(--surface-subtle)] px-4 py-2 text-xs">
-            <div className="flex min-w-0 items-center gap-2 text-[var(--text-secondary)]">
+          <div className="flex items-center justify-between gap-3 border-t border-[var(--border-subtle)] bg-[var(--surface-card)] px-4 py-2.5 text-xs">
+            <div className="flex min-w-0 flex-1 items-center gap-2.5 border-l-2 border-[#0066FF] pl-2.5">
               <Reply className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
               <span className="shrink-0 font-bold text-[var(--text-primary)]">
                 Respondendo a {replyingTo.authorName}
               </span>
               <span className="truncate text-[var(--text-muted)]">
-                {replyingTo.content}
+                {replyingTo.content || "Imagem anexada"}
               </span>
             </div>
             <button
               type="button"
               onClick={() => setReplyingTo(null)}
               aria-label="Cancelar resposta"
-              className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full text-[var(--text-muted)] transition hover:bg-[var(--surface-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -4172,8 +4243,9 @@ export function PulseWorkspace() {
         {/* Barra de Envio de Mensagem (com Ctrl+V print, anexo, arquivo, enquete e SSE) */}
         <form
           onSubmit={handleSendMessage}
-          className="flex items-center gap-2 border-t border-[var(--border-subtle)] bg-[var(--surface-header)] px-4 py-3"
+          className="border-t border-[var(--border-subtle)] bg-[var(--surface-header)] px-4 pt-3 pb-2"
         >
+          <div className="flex items-end gap-2">
           <input
             ref={channelFileInputRef}
             type="file"
@@ -4250,40 +4322,51 @@ export function PulseWorkspace() {
               </div>
             ) : null}
           </div>
-          <input
-            type="text"
-            value={draft}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              notifyTyping();
-            }}
-            onPaste={(e) => {
-              const items = e.clipboardData?.items;
-              if (!items) return;
-              for (const item of Array.from(items)) {
-                if (item.type.startsWith("image/")) {
-                  const file = item.getAsFile();
-                  if (file) {
-                    e.preventDefault();
-                    void handleAttachChannelImage(file);
-                    break;
+          <div className="flex min-h-11 flex-1 items-center gap-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-4 py-2 transition focus-within:border-[#0066FF] focus-within:ring-2 focus-within:ring-[#0066FF]/25">
+            <textarea
+              ref={composerTextareaRef}
+              rows={1}
+              value={draft}
+              onChange={(e) => {
+                setDraft(e.target.value);
+                notifyTyping();
+                e.currentTarget.style.height = "auto";
+                e.currentTarget.style.height = `${Math.min(e.currentTarget.scrollHeight, 128)}px`;
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  void handleSendMessage();
+                }
+              }}
+              onPaste={(e) => {
+                const items = e.clipboardData?.items;
+                if (!items) return;
+                for (const item of Array.from(items)) {
+                  if (item.type.startsWith("image/")) {
+                    const file = item.getAsFile();
+                    if (file) {
+                      e.preventDefault();
+                      void handleAttachChannelImage(file);
+                      break;
+                    }
                   }
                 }
+              }}
+              placeholder={`Conversar em #${activeTextChannel?.name ?? "geral"}... (@mencionar · Ctrl+V print)`}
+              className="max-h-32 w-full resize-none bg-transparent text-sm leading-6 text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+            />
+            <span
+              title={
+                sseLive
+                  ? "Chat conectado em tempo real (SSE)"
+                  : "Reconectando stream em tempo real..."
               }
-            }}
-            placeholder={`Conversar em #${activeTextChannel?.name ?? "geral"}... (@mencionar · Ctrl+V print)`}
-            className="h-11 flex-1 rounded-full border border-[var(--border-strong)] bg-[var(--surface-subtle)] px-4 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[#0066FF] focus:outline-none"
-          />
-          <span
-            title={
-              sseLive
-                ? "Chat conectado em tempo real (SSE)"
-                : "Reconectando stream em tempo real..."
-            }
-            className={`hidden h-2 w-2 shrink-0 rounded-full sm:inline-block ${
-              sseLive ? "bg-[#22C55E]" : "bg-zinc-500"
-            }`}
-          />
+              className={`hidden h-2 w-2 shrink-0 rounded-full sm:inline-block ${
+                sseLive ? "bg-[#22C55E]" : "bg-zinc-500"
+              }`}
+            />
+          </div>
           <button
             type="submit"
             disabled={(!draft.trim() && !draftImage && !draftAttachment) || sending}
@@ -4292,20 +4375,42 @@ export function PulseWorkspace() {
           >
             <Send className="h-4 w-4" />
           </button>
+          </div>
+          <div className="mt-1.5 hidden items-center justify-between px-1 text-xs text-[var(--text-muted)] sm:flex">
+            <span className="inline-flex items-center gap-1.5">
+              <kbd className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-card)] px-1.5 py-0.5 text-xs font-semibold text-[var(--text-secondary)]">
+                Enter
+              </kbd>
+              <span>enviar</span>
+              <span aria-hidden="true">·</span>
+              <kbd className="rounded-md border border-[var(--border-subtle)] bg-[var(--surface-card)] px-1.5 py-0.5 text-xs font-semibold text-[var(--text-secondary)]">
+                Shift+Enter
+              </kbd>
+              <span>nova linha</span>
+            </span>
+            <span>**negrito** · *itálico* · `código`</span>
+          </div>
         </form>
       </div>
 
       {/* 4. Coluna Direita: Membros do Servidor (Ajustável - Mostrar/Ocultar) */}
       {showMembers ? (
-        <aside className="hidden w-56 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--surface-subtle)] xl:flex">
-        <div className="flex h-14 items-center gap-2 border-b border-[var(--border-subtle)] px-4">
-          <Users className="h-4 w-4 text-[var(--text-muted)]" />
-          <span className="text-xs font-bold tracking-wider text-[var(--text-muted)] uppercase">
-            Membros ({members.length})
+        <aside className="hidden w-60 shrink-0 flex-col border-l border-[var(--border-subtle)] bg-[var(--surface-subtle)] xl:flex">
+        <div className="flex h-14 items-center justify-between border-b border-[var(--border-subtle)] px-4">
+          <div className="flex items-center gap-2">
+            <Users className="h-4 w-4 text-[var(--text-muted)]" />
+            <span className="text-xs font-bold tracking-wider text-[var(--text-muted)] uppercase">
+              Membros
+            </span>
+          </div>
+          <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--surface-card)] px-2 py-0.5 font-mono-data text-xs font-bold text-[var(--text-secondary)]">
+            {members.length}
           </span>
         </div>
         <ul className="flex-1 space-y-1.5 overflow-y-auto p-3">
-          {members.map((m) => {
+          {[...members]
+            .sort((a, b) => Number(b.isOnline) - Number(a.isOnline))
+            .map((m) => {
             const matchingGame = m.currentGame
               ? games.find(
                   (g) =>
@@ -4316,40 +4421,60 @@ export function PulseWorkspace() {
                 )
               : null;
             const statusDotClass = !m.isOnline
-              ? "bg-[var(--text-muted)]"
+              ? "bg-[var(--text-muted)]/70"
               : m.presenceStatus === "dnd"
                 ? "bg-[#F83A3A]"
                 : m.presenceStatus === "idle"
-                  ? "bg-amber-400"
+                  ? "bg-[#FFB74A]"
                   : "bg-[#22C55E]";
+            const statusRingClass = !m.isOnline
+              ? "ring-1 ring-[var(--border-strong)]"
+              : m.presenceStatus === "dnd"
+                ? "ring-2 ring-[#F83A3A] ring-offset-2 ring-offset-[var(--surface-subtle)]"
+                : m.presenceStatus === "idle"
+                  ? "ring-2 ring-[#FFB74A] ring-offset-2 ring-offset-[var(--surface-subtle)]"
+                  : "ring-2 ring-[#22C55E] ring-offset-2 ring-offset-[var(--surface-subtle)]";
+            const statusLabel = !m.isOnline
+              ? "Offline"
+              : m.presenceStatus === "dnd"
+                ? "Não Perturbe"
+                : m.presenceStatus === "idle"
+                  ? "Ausente"
+                  : "Online";
             return (
-              <li key={m.id} className="space-y-1">
+              <li
+                key={m.id}
+                className={`space-y-1 transition-opacity ${
+                  m.isOnline ? "opacity-100" : "opacity-65 hover:opacity-100"
+                }`}
+              >
                 <button
                   type="button"
                   onClick={() => setSelectedPersonId(m.id)}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition hover:bg-[var(--surface-card)] cursor-pointer"
+                  className="flex w-full items-center gap-3 rounded-2xl px-2.5 py-2 text-left transition hover:bg-[var(--surface-card)] cursor-pointer"
                 >
                   <div className="relative shrink-0">
                     {m.avatarUrl ? (
                       <img
                         src={m.avatarUrl}
                         alt={m.name}
-                        className="h-8 w-8 rounded-full object-cover"
+                        className={`h-8 w-8 rounded-full object-cover ${statusRingClass}`}
                       />
                     ) : (
                       <span
-                        className="flex h-8 w-8 items-center justify-center rounded-full text-xs font-extrabold text-white"
+                        className={`flex h-8 w-8 items-center justify-center rounded-full text-xs font-extrabold text-white ${statusRingClass}`}
                         style={{ backgroundColor: m.avatarColor }}
                       >
                         {m.name.charAt(0).toUpperCase()}
                       </span>
                     )}
                     <span
+                      title={statusLabel}
                       className={`absolute -right-0.5 -bottom-0.5 h-3 w-3 rounded-full border-2 border-[var(--surface-subtle)] ${statusDotClass}`}
                     />
                   </div>
                   <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <p
                         className="truncate text-xs font-bold text-[var(--text-primary)]"
                         style={
@@ -4362,30 +4487,24 @@ export function PulseWorkspace() {
                       </p>
                       {m.customRoles?.[0] ? (
                         <span
-                          className="rounded px-1 py-0.5 text-[9px] font-bold text-white"
+                          className="rounded-full px-2 py-0.5 text-xs leading-none font-semibold text-white"
                           style={{ backgroundColor: m.customRoles[0].color }}
                         >
                           {m.customRoles[0].name}
                         </span>
                       ) : m.role === "owner" ? (
-                        <span className="rounded bg-[var(--accent-soft)] px-1 py-0.5 text-[9px] font-bold text-[var(--accent-text)]">
-                          DONO
+                        <span className="rounded-full border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-xs leading-none font-semibold text-[var(--accent-text)]">
+                          Dono
                         </span>
                       ) : null}
                     </div>
                     {m.currentGame ? (
-                      <p className="truncate text-[10px] font-bold text-[var(--status-success-text)]">
+                      <p className="mt-0.5 truncate text-xs font-semibold text-[var(--status-success-text)]">
                         Jogando {m.currentGame}
                       </p>
                     ) : (
-                      <p className="text-[10px] text-[var(--text-muted)]">
-                        {!m.isOnline
-                          ? "Offline"
-                          : m.presenceStatus === "dnd"
-                            ? "Não Perturbe"
-                            : m.presenceStatus === "idle"
-                              ? "Ausente"
-                              : "Online"}
+                      <p className="mt-0.5 text-xs text-[var(--text-muted)]">
+                        {statusLabel}
                       </p>
                     )}
                   </div>
@@ -4394,9 +4513,9 @@ export function PulseWorkspace() {
                   <button
                     type="button"
                     onClick={() => void handleLaunchGame(matchingGame)}
-                    className="ml-10 inline-flex h-6 items-center gap-1 rounded-full bg-[#0066FF]/15 px-2.5 text-[10px] font-extrabold text-[#4d94ff] transition hover:bg-[#0066FF] hover:text-white cursor-pointer"
+                    className="ml-11 inline-flex h-7 items-center gap-1.5 rounded-full bg-[#0066FF]/15 px-3 text-xs font-bold text-[#4d94ff] transition hover:bg-[#0066FF] hover:text-white cursor-pointer"
                   >
-                    <Play className="h-2.5 w-2.5 fill-current" />
+                    <Play className="h-3 w-3 fill-current" />
                     Entrar na partida
                   </button>
                 ) : null}
@@ -5187,25 +5306,53 @@ export function PulseWorkspace() {
       {/* Lightbox de Imagem / Print em tela cheia */}
       {lightboxImage ? (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/85 p-4"
+          className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-[#090B0E]/88 p-4 backdrop-blur-md"
           role="dialog"
           aria-modal="true"
+          aria-label="Visualização de imagem em tela cheia"
           onClick={() => setLightboxImage(null)}
         >
-          <button
-            type="button"
-            onClick={() => setLightboxImage(null)}
-            aria-label="Fechar imagem"
-            className="fixed top-4 right-4 flex h-10 w-10 items-center justify-center rounded-full bg-white/10 text-white hover:bg-white/20 cursor-pointer"
-          >
-            <X className="h-5 w-5" />
-          </button>
-          <img
-            src={lightboxImage}
-            alt="Imagem ampliada"
+          <div
             onClick={(e) => e.stopPropagation()}
-            className="max-h-[90dvh] max-w-[92vw] rounded-2xl object-contain shadow-2xl"
-          />
+            className="animate-lightbox-in relative flex max-h-[82dvh] max-w-[92vw] items-center justify-center overflow-hidden rounded-3xl border border-white/15 bg-[#12161D]/80 p-2 shadow-[0_24px_80px_-12px_rgba(0,0,0,0.9)]"
+          >
+            <img
+              src={lightboxImage}
+              alt="Imagem ampliada"
+              className="max-h-[79dvh] max-w-[89vw] rounded-2xl object-contain"
+            />
+          </div>
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="glass-pill-bar flex flex-wrap items-center gap-2 rounded-full px-3 py-2"
+          >
+            <a
+              href={lightboxImage}
+              download="pulse-imagem.png"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full bg-[#0066FF] px-4 text-xs font-bold text-white transition hover:bg-[#1a75ff]"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Baixar imagem
+            </a>
+            <a
+              href={lightboxImage}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-4 text-xs font-bold text-white transition hover:bg-white/20"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              Abrir original
+            </a>
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              aria-label="Fechar imagem"
+              className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3.5 text-xs font-bold text-zinc-200 transition hover:bg-white/15 hover:text-white cursor-pointer"
+            >
+              <X className="h-3.5 w-3.5" />
+              Fechar (Esc)
+            </button>
+          </div>
         </div>
       ) : null}
 
