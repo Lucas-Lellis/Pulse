@@ -143,7 +143,11 @@ export interface MemberDto {
 }
 
 export interface WatchPartyState {
-  videoId: string;
+  videoId?: string;
+  provider: "youtube" | "twitch" | "vimeo" | "video" | "iframe";
+  embedUrl: string;
+  rawUrl: string;
+  title?: string;
   playing: boolean;
   startedBy: string;
   updatedAt: string;

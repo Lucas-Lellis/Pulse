@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { getSessionUser } from "@/lib/server/auth";
 import { getSql } from "@/lib/server/db";
 import { publishTopic } from "@/lib/server/realtime";
+import type { WatchPartyState } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -23,6 +24,83 @@ function extractYouTubeId(input: string): string | null {
     return null;
   }
   return null;
+}
+
+function parseWatchPartyLink(
+  rawInput: string,
+  hostHeader: string
+): Pick<WatchPartyState, "provider" | "embedUrl" | "rawUrl" | "videoId" | "title"> | null {
+  const trimmed = rawInput.trim();
+  if (!trimmed) return null;
+
+  // 1) YouTube (ID direto ou URL)
+  const ytId = extractYouTubeId(trimmed);
+  if (ytId) {
+    return {
+      provider: "youtube",
+      videoId: ytId,
+      embedUrl: `https://www.youtube.com/embed/${ytId}?autoplay=1`,
+      rawUrl: trimmed.startsWith("http") ? trimmed : `https://www.youtube.com/watch?v=${ytId}`,
+      title: "YouTube",
+    };
+  }
+
+  // Garante protocolo https:// se o usuário colou sem protocolo
+  const normalized = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+  let u: URL;
+  try {
+    u = new URL(normalized);
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+  } catch {
+    return null;
+  }
+
+  const host = u.hostname.toLowerCase();
+
+  // 2) Twitch
+  if (host.includes("twitch.tv")) {
+    const parentHost = (hostHeader.split(":")[0] || "localhost").trim();
+    const channel = u.pathname.replace(/^\//, "").split("/")[0];
+    if (channel && channel !== "videos") {
+      return {
+        provider: "twitch",
+        embedUrl: `https://player.twitch.tv/?channel=${encodeURIComponent(channel)}&parent=${encodeURIComponent(parentHost)}`,
+        rawUrl: u.toString(),
+        title: `Twitch · ${channel}`,
+      };
+    }
+  }
+
+  // 3) Vimeo
+  if (host.includes("vimeo.com")) {
+    const match = u.pathname.match(/\/(\d+)/);
+    if (match) {
+      return {
+        provider: "vimeo",
+        embedUrl: `https://player.vimeo.com/video/${match[1]}?autoplay=1`,
+        rawUrl: u.toString(),
+        title: "Vimeo",
+      };
+    }
+  }
+
+  // 4) Vídeo direto (.mp4 / .webm / .ogg)
+  if (/\.(mp4|webm|ogg)(\?.*)?$/i.test(u.pathname)) {
+    return {
+      provider: "video",
+      embedUrl: u.toString(),
+      rawUrl: u.toString(),
+      title: u.pathname.split("/").pop() || "Vídeo direto",
+    };
+  }
+
+  // 5) Qualquer outro link/embed https
+  return {
+    provider: "iframe",
+    embedUrl: u.toString(),
+    rawUrl: u.toString(),
+    title: host.replace(/^www\./, ""),
+  };
 }
 
 export async function POST(
@@ -56,16 +134,17 @@ export async function POST(
     return NextResponse.json({ watchParty: null }, { status: 200 });
   }
 
-  const videoId = extractYouTubeId(body.url);
-  if (!videoId) {
+  const hostHeader = req.headers.get("host") || "pulse-kappa-kohl.vercel.app";
+  const parsed = parseWatchPartyLink(body.url, hostHeader);
+  if (!parsed) {
     return NextResponse.json(
-      { detail: "Informe um link válido do YouTube." },
+      { detail: "Informe um link válido (YouTube, Twitch, Vimeo, MP4 ou URL https://)." },
       { status: 400 }
     );
   }
 
-  const state = {
-    videoId,
+  const state: WatchPartyState = {
+    ...parsed,
     playing: body.playing ?? true,
     startedBy: user.name,
     updatedAt: new Date().toISOString(),

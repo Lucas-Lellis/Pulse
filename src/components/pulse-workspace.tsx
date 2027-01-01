@@ -381,6 +381,8 @@ export function PulseWorkspace() {
   const [watchParty, setWatchParty] = useState<WatchPartyState | null>(null);
   const [watchPartyOpen, setWatchPartyOpen] = useState(false);
   const [watchPartyUrl, setWatchPartyUrl] = useState("");
+  const [watchPartyQueue, setWatchPartyQueue] = useState<Array<{ id: string; url: string; label: string }>>([]);
+  const [watchPartyBusy, setWatchPartyBusy] = useState(false);
   const [quickSwitcherOpen, setQuickSwitcherOpen] = useState(false);
   const [eventsModalOpen, setEventsModalOpen] = useState(false);
   const [pollModalOpen, setPollModalOpen] = useState(false);
@@ -1530,23 +1532,52 @@ export function PulseWorkspace() {
     });
   }
 
+  async function launchWatchPartyLink(rawUrl: string) {
+    if (!activeTextChannelId || !rawUrl.trim()) return;
+    setWatchPartyBusy(true);
+    try {
+      const res = await fetch(`/api/channels/${activeTextChannelId}/watch-party`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ url: rawUrl.trim(), playing: true }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        watchParty?: WatchPartyState | null;
+        detail?: string;
+      };
+      if (res.ok && data.watchParty) {
+        setWatchParty(data.watchParty);
+        setWatchPartyUrl("");
+        toast("Watch Party sincronizada para todo o canal!", "success");
+      } else {
+        toast(data.detail || "Cole um link válido (YouTube, Twitch, Vimeo, MP4 ou URL).", "error");
+      }
+    } finally {
+      setWatchPartyBusy(false);
+    }
+  }
+
   async function handleStartWatchParty(e: React.FormEvent) {
     e.preventDefault();
-    if (!activeTextChannelId || !watchPartyUrl.trim()) return;
-    const res = await fetch(`/api/channels/${activeTextChannelId}/watch-party`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url: watchPartyUrl.trim(), playing: true }),
-    });
-    if (res.ok) {
-      const data = (await res.json()) as { watchParty?: WatchPartyState | null };
-      if (data.watchParty) setWatchParty(data.watchParty);
-      setWatchPartyUrl("");
-      setWatchPartyOpen(false);
-      toast("Watch Party iniciada para todo o canal!", "success");
-    } else {
-      toast("Cole um link válido do YouTube.", "error");
+    await launchWatchPartyLink(watchPartyUrl);
+  }
+
+  function handleAddToWatchQueue() {
+    const clean = watchPartyUrl.trim();
+    if (!clean) return;
+    let label = clean;
+    try {
+      const u = new URL(/^https?:\/\//i.test(clean) ? clean : `https://${clean}`);
+      label = `${u.hostname.replace(/^www\./, "")}${u.pathname !== "/" ? u.pathname.slice(0, 28) : ""}`;
+    } catch {
+      label = clean.slice(0, 36);
     }
+    setWatchPartyQueue((prev) => [
+      ...prev,
+      { id: `${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, url: clean, label },
+    ]);
+    setWatchPartyUrl("");
+    toast("Link adicionado à fila da Watch Party!", "success");
   }
 
   async function handleStopWatchParty() {
@@ -3033,60 +3064,23 @@ export function PulseWorkspace() {
               ) : null}
             </div>
 
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setWatchPartyOpen((v) => !v);
-                  setPinsOpen(false);
-                }}
-                title="Watch Party (Assistir YouTube junto com o squad)"
-                aria-label="Watch Party"
-                className={`flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-bold transition cursor-pointer ${
-                  watchParty || watchPartyOpen
-                    ? "border-[#F83A3A] bg-[#F83A3A]/15 text-[#F83A3A]"
-                    : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                <Tv className="h-3.5 w-3.5" />
-                <span className="hidden lg:inline">Watch Party</span>
-              </button>
-              {watchPartyOpen ? (
-                <form
-                  onSubmit={handleStartWatchParty}
-                  className="absolute right-0 z-40 mt-2 w-80 space-y-2 rounded-2xl border border-[var(--border-strong)] bg-[var(--surface-card)] p-3 shadow-2xl"
-                >
-                  <p className="text-xs font-extrabold text-[var(--text-primary)]">
-                    Assistir Junto (YouTube)
-                  </p>
-                  <p className="text-[11px] text-[var(--text-muted)]">
-                    Cole um link do YouTube para abrir o player sincronizado para todos no canal.
-                  </p>
-                  <input
-                    type="url"
-                    value={watchPartyUrl}
-                    onChange={(e) => setWatchPartyUrl(e.target.value)}
-                    placeholder="https://www.youtube.com/watch?v=..."
-                    className="h-9 w-full rounded-xl border border-[var(--border-default)] bg-[var(--surface-subtle)] px-3 text-xs text-[var(--text-primary)] focus:border-[#0066FF] focus:outline-none"
-                  />
-                  <div className="flex justify-end gap-2">
-                    <button
-                      type="button"
-                      onClick={() => setWatchPartyOpen(false)}
-                      className="h-8 rounded-full px-3 text-xs font-bold text-[var(--text-muted)] cursor-pointer"
-                    >
-                      Cancelar
-                    </button>
-                    <button
-                      type="submit"
-                      className="h-8 rounded-full bg-[#0066FF] px-4 text-xs font-bold text-white cursor-pointer"
-                    >
-                      Iniciar
-                    </button>
-                  </div>
-                </form>
-              ) : null}
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setWatchPartyOpen(true);
+                setPinsOpen(false);
+              }}
+              title="Watch Party (Abrir tela de cinema e colocar links)"
+              aria-label="Watch Party"
+              className={`flex h-9 items-center gap-1.5 rounded-full border px-3 text-xs font-bold transition cursor-pointer ${
+                watchParty || watchPartyOpen
+                  ? "border-[#F83A3A] bg-[#F83A3A]/15 text-[#F83A3A]"
+                  : "border-[var(--border-subtle)] bg-[var(--surface-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              <Tv className="h-3.5 w-3.5" />
+              <span className="hidden lg:inline">Watch Party</span>
+            </button>
 
             <button
               type="button"
@@ -3138,15 +3132,28 @@ export function PulseWorkspace() {
           />
         ) : null}
 
-        {/* Watch Party (Assistir Junto sincronizado no canal) */}
-        {watchParty ? (
-          <section className="shrink-0 border-b border-[var(--border-subtle)] bg-black/90 px-4 py-3">
-            <div className="mx-auto max-w-2xl space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1.5 text-xs font-extrabold text-white">
-                  <Tv className="h-3.5 w-3.5 text-[#F83A3A]" />
-                  Watch Party · iniciado por {watchParty.startedBy}
+        {/* Barra compacta da Watch Party ativa (clique para abrir em tela cheia) */}
+        {watchParty && !watchPartyOpen ? (
+          <section className="shrink-0 border-b border-[var(--border-subtle)] bg-black/90 px-4 py-2.5">
+            <div className="mx-auto flex max-w-3xl items-center justify-between gap-3">
+              <button
+                type="button"
+                onClick={() => setWatchPartyOpen(true)}
+                className="flex min-w-0 items-center gap-2 text-left text-xs font-extrabold text-white hover:text-sky-300 cursor-pointer"
+              >
+                <Tv className="h-4 w-4 shrink-0 text-[#F83A3A]" />
+                <span className="truncate">
+                  Watch Party ({watchParty.title || watchParty.provider}) · iniciado por {watchParty.startedBy}
                 </span>
+              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setWatchPartyOpen(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-full bg-[#0066FF] px-3 text-[11px] font-bold text-white hover:bg-[#1a75ff] cursor-pointer"
+                >
+                  Abrir tela
+                </button>
                 <button
                   type="button"
                   onClick={() => void handleStopWatchParty()}
@@ -3156,17 +3163,211 @@ export function PulseWorkspace() {
                   Encerrar
                 </button>
               </div>
-              <div className="aspect-video w-full overflow-hidden rounded-2xl border border-white/15">
-                <iframe
-                  src={`https://www.youtube.com/embed/${watchParty.videoId}?autoplay=1`}
-                  title="Watch Party YouTube"
-                  allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-                  allowFullScreen
-                  className="h-full w-full border-0"
-                />
-              </div>
             </div>
           </section>
+        ) : null}
+
+        {/* Tela Dedicada de Cinema — Watch Party (colar links, fila e player em tela cheia) */}
+        {watchPartyOpen ? (
+          <div
+            className="fixed inset-0 z-50 flex flex-col bg-[#07090E]/96 backdrop-blur-xl"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Watch Party — Cinema do Squad"
+          >
+            {/* Topo da tela Watch Party */}
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 bg-black/50 px-4 py-3 sm:px-6">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-[#F83A3A]/15 text-[#F83A3A]">
+                  <Tv className="h-4 w-4" />
+                </span>
+                <div>
+                  <h2 className="font-display text-base font-extrabold tracking-[-0.02em] text-white">
+                    Watch Party · Cinema do Squad
+                  </h2>
+                  <p className="text-[11px] text-slate-400">
+                    {watchParty
+                      ? `Passando agora (${watchParty.title || watchParty.provider}) · iniciado por ${watchParty.startedBy}`
+                      : "Cole links do YouTube, Twitch, Vimeo, MP4 ou qualquer URL para assistir junto no canal"}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {watchParty ? (
+                  <>
+                    <a
+                      href={watchParty.rawUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/5 px-3.5 text-xs font-bold text-slate-200 hover:bg-white/10"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      Abrir link
+                    </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleStopWatchParty()}
+                      className="inline-flex h-9 items-center gap-1.5 rounded-full border border-rose-500/40 bg-rose-500/15 px-3.5 text-xs font-bold text-rose-300 hover:bg-rose-500 hover:text-white cursor-pointer"
+                    >
+                      Encerrar para todos
+                    </button>
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={() => setWatchPartyOpen(false)}
+                  className="inline-flex h-9 items-center gap-1.5 rounded-full border border-white/15 bg-white/10 px-4 text-xs font-bold text-white hover:bg-white/20 cursor-pointer"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  Voltar ao chat
+                </button>
+              </div>
+            </header>
+
+            {/* Corpo: Barra de Links + Player + Fila */}
+            <div className="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-4 overflow-y-auto p-4 sm:p-6">
+              {/* Barra de colar links */}
+              <form
+                onSubmit={handleStartWatchParty}
+                className="flex flex-col gap-2 rounded-2xl border border-white/10 bg-white/[0.04] p-3 sm:flex-row sm:items-center"
+              >
+                <input
+                  type="text"
+                  value={watchPartyUrl}
+                  onChange={(e) => setWatchPartyUrl(e.target.value)}
+                  placeholder="Cole um link (YouTube, Twitch, Vimeo, MP4 ou https://...)"
+                  className="h-11 flex-1 rounded-xl border border-white/15 bg-black/50 px-3.5 text-sm text-white placeholder:text-slate-500 focus:border-[#0066FF] focus:outline-none"
+                />
+                <div className="flex shrink-0 items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={!watchPartyUrl.trim()}
+                    onClick={handleAddToWatchQueue}
+                    className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-white/15 bg-white/5 px-4 text-xs font-bold text-slate-200 transition hover:bg-white/12 disabled:opacity-40 cursor-pointer"
+                  >
+                    <Plus className="h-4 w-4" />
+                    Na fila
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={watchPartyBusy || !watchPartyUrl.trim()}
+                    className="inline-flex h-11 items-center gap-1.5 rounded-xl bg-[#0066FF] px-5 text-xs font-extrabold text-white shadow-[0_8px_20px_-6px_rgba(0,102,255,0.65)] transition hover:bg-[#1a75ff] disabled:opacity-50 cursor-pointer"
+                  >
+                    <Play className="h-3.5 w-3.5 fill-current" />
+                    {watchPartyBusy ? "Abrindo..." : "Assistir agora"}
+                  </button>
+                </div>
+              </form>
+
+              <div className="grid flex-1 gap-4 lg:grid-cols-[1fr_280px]">
+                {/* Player Principal 16:9 */}
+                <div className="flex flex-col justify-center">
+                  {watchParty ? (
+                    <div className="aspect-video w-full overflow-hidden rounded-3xl border border-white/15 bg-black shadow-2xl">
+                      {watchParty.provider === "video" ? (
+                        <video
+                          key={watchParty.embedUrl}
+                          src={watchParty.embedUrl}
+                          controls
+                          autoPlay
+                          className="h-full w-full bg-black"
+                        />
+                      ) : (
+                        <iframe
+                          key={watchParty.embedUrl}
+                          src={
+                            watchParty.embedUrl ||
+                            (watchParty.videoId
+                              ? `https://www.youtube.com/embed/${watchParty.videoId}?autoplay=1`
+                              : "")
+                          }
+                          title={watchParty.title || "Watch Party"}
+                          allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen"
+                          allowFullScreen
+                          className="h-full w-full border-0"
+                        />
+                      )}
+                    </div>
+                  ) : (
+                    <div className="flex aspect-video w-full flex-col items-center justify-center rounded-3xl border border-dashed border-white/15 bg-white/[0.02] p-8 text-center">
+                      <Tv className="h-12 w-12 text-slate-600" />
+                      <h3 className="font-display mt-3 text-lg font-extrabold text-white">
+                        Nenhum link tocando ainda
+                      </h3>
+                      <p className="mt-1 max-w-md text-xs leading-relaxed text-slate-400">
+                        Cole qualquer link do YouTube, Twitch, Vimeo, vídeo MP4 ou URL acima e clique em{" "}
+                        <strong className="text-white">Assistir agora</strong> para sincronizar com todo o canal.
+                      </p>
+                    </div>
+                  )}
+                </div>
+
+                {/* Fila de Links */}
+                <aside className="flex flex-col rounded-3xl border border-white/10 bg-white/[0.03] p-4">
+                  <div className="flex items-center justify-between">
+                    <p className="text-xs font-extrabold tracking-[0.1em] text-slate-300 uppercase">
+                      Fila de links ({watchPartyQueue.length})
+                    </p>
+                    {watchPartyQueue.length > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => setWatchPartyQueue([])}
+                        className="text-[11px] font-semibold text-slate-400 hover:text-rose-400 cursor-pointer"
+                      >
+                        Limpar
+                      </button>
+                    ) : null}
+                  </div>
+
+                  {watchPartyQueue.length === 0 ? (
+                    <p className="mt-4 text-xs leading-relaxed text-slate-500">
+                      Use o botão <strong className="text-slate-300">+ Na fila</strong> para montar uma lista de vídeos e trocar com 1 clique.
+                    </p>
+                  ) : (
+                    <div className="mt-3 space-y-2 overflow-y-auto">
+                      {watchPartyQueue.map((item, idx) => (
+                        <div
+                          key={item.id}
+                          className="flex items-center justify-between gap-2 rounded-xl border border-white/10 bg-black/40 p-2.5"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => {
+                              void launchWatchPartyLink(item.url);
+                              setWatchPartyQueue((prev) =>
+                                prev.filter((q) => q.id !== item.id)
+                              );
+                            }}
+                            className="min-w-0 flex-1 text-left cursor-pointer"
+                          >
+                            <p className="truncate text-xs font-bold text-white hover:text-sky-300">
+                              {idx + 1}. {item.label}
+                            </p>
+                            <p className="truncate text-[10px] text-slate-500">
+                              Clique para reproduzir agora
+                            </p>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setWatchPartyQueue((prev) =>
+                                prev.filter((q) => q.id !== item.id)
+                              )
+                            }
+                            aria-label="Remover da fila"
+                            className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-rose-400 cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </aside>
+              </div>
+            </div>
+          </div>
         ) : null}
 
         {/* Feed de Mensagens (agrupadas estilo Discord + separador de data + busca) */}
